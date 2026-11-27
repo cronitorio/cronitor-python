@@ -10,13 +10,13 @@ import atexit
 import threading
 
 from .monitor import Monitor, YAML
+from .errors import ErrorApp, ErrorGroup
 from . import capture, ingest
 from .ingest import flush
-from .capture import capture_exception, capture_message, logger, LogHandler
+from .capture import capture_exception, capture_message
 
-# the package's own diagnostics; `cronitor.logger` ships structured logs to Cronitor
-_logger = logging.getLogger(__name__)
-_logger.setLevel(logging.INFO)
+logger = logging.getLogger(__name__)
+logger.setLevel(logging.INFO)
 
 # configuration variables
 api_key = os.getenv('CRONITOR_API_KEY', None)
@@ -27,13 +27,9 @@ timeout = os.getenv('CRONITOR_TIMEOUT', None)
 if timeout is not None:
     timeout = int(timeout)
 
-# base URL for telemetry pings and exception/log envelopes, e.g. http://localhost:9100 in development
+dsn = os.getenv('CRONITOR_DSN', None)
 ingest_url = os.getenv('CRONITOR_INGEST_URL') or ingest.DEFAULT_INGEST_URL
-# attached to exception events and logs
 release = os.getenv('CRONITOR_RELEASE', None)
-# service monitor key that exception events and logs belong to, unless a call names another
-service = os.getenv('CRONITOR_SERVICE', None)
-# send an exception event when a function decorated with @cronitor.job raises
 capture_exceptions = True
 
 celerybeat_only = False
@@ -47,6 +43,12 @@ if this.config:
     this.read_config() # set config vars contained within
 
 class MonitorNotFound(Exception):
+    pass
+
+class ErrorAppNotFound(Exception):
+    pass
+
+class ErrorGroupNotFound(Exception):
     pass
 
 class ConfigValidationError(Exception):
@@ -71,13 +73,12 @@ def _safe_ping(monitor, **params):
     """Pings are best effort: a telemetry outage must never stop or fail the job."""
     try:
         return monitor.ping(**params)
-    except Exception as e:  # noqa: BLE001 - any transport error is swallowed on purpose
-        _logger.warning('Cronitor could not send the %s ping for %s: %s', params.get('state'), monitor.key, e)
+    except Exception as e:
+        logger.warning('Cronitor could not send the %s ping for %s: %s', params.get('state'), monitor.key, e)
         return None
 
 
-# include_output is deprecated in favor of log_output and can be removed in 5.0 release
-def job(key, env=None, log_output=True, include_output=True, attributes=None):
+def job(key, env=None, log_output=True, include_output=True, attributes=None, capture_exceptions=None):
 
     if type(attributes) is dict:
         attributes['key'] = key
@@ -91,7 +92,6 @@ def job(key, env=None, log_output=True, include_output=True, attributes=None):
             monitor = Monitor(key, env=env)
             # use start as the series param to match run/fail/complete correctly
             _safe_ping(monitor, state=State.RUN, series=start)
-            # exceptions and logs captured while the function runs are bound to this run
             job_env = env or this.environment
             token = capture.bind_job(key, start, job_env)
             try:
@@ -99,7 +99,8 @@ def job(key, env=None, log_output=True, include_output=True, attributes=None):
             except Exception as e:
                 duration = datetime.now().timestamp() - start
                 _safe_ping(monitor, state=State.FAIL, message=str(e), metrics={'duration': duration}, series=start)
-                if this.capture_exceptions:
+                should_capture = this.capture_exceptions if capture_exceptions is None else capture_exceptions
+                if should_capture:
                     capture._capture_exception(e, monitor=key, series=start, env=job_env,
                                                mechanism='cronitor.job', handled=False)
                 raise e
@@ -132,11 +133,12 @@ def apply_config(rollback=False):
         job_count = len(monitors.get('jobs', []))
         check_count = len(monitors.get('checks', []))
         heartbeat_count = len(monitors.get('heartbeats', []))
-        total_count = sum([job_count, check_count, heartbeat_count])
-        _logger.info('{} monitor{} {}'.format(total_count, 's' if total_count != 1 else '', 'validated.' if rollback else 'synced.',))
+        error_count = len(monitors.get('errors', []))
+        total_count = sum([job_count, check_count, heartbeat_count, error_count])
+        logger.info('{} monitor{} {}'.format(total_count, 's' if total_count != 1 else '', 'validated.' if rollback else 'synced.',))
         return True
     except (yaml.YAMLError, ConfigValidationError, APIValidationError, APIError, AuthenticationError) as e:
-        _logger.error(e)
+        logger.error(e)
         return False
 
 def read_config(path=None, output=False):

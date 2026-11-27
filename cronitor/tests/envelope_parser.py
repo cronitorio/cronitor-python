@@ -93,12 +93,6 @@ class RecordingSend(object):
     def events(self):
         return [payload for _, payload in self.items('event')]
 
-    def log_records(self):
-        records = []
-        for _, payload in self.items('log'):
-            records.extend(payload['items'])
-        return records
-
     def wait_for(self, count, timeout=2.0):
         deadline = time.time() + timeout
         while time.time() < deadline:

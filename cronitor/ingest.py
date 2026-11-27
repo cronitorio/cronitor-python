@@ -1,9 +1,9 @@
-"""Envelope encoding and background transport for exception events and logs.
+"""Envelope encoding and background transport for exception and message events.
 
-Payloads use the Sentry envelope format and are sent to
-``{cronitor.ingest_url}/api/envelope``. Sending happens on one daemon thread
-with a bounded queue, so callers are never blocked by the network and never
-see a transport error.
+Payloads use the Sentry envelope format and are sent to the endpoint derived
+from ``cronitor.dsn`` (``{scheme}://{netloc}/api/{project_id}/envelope/``).
+Sending happens on one daemon thread with a bounded queue, so callers are never
+blocked by the network and never see a transport error.
 """
 import atexit
 import gzip
@@ -15,6 +15,7 @@ import queue
 import threading
 import time
 from datetime import datetime, timezone
+from urllib.parse import urlparse
 
 import cronitor
 from ._version import __version__
@@ -26,8 +27,6 @@ SDK_NAME = 'cronitor-python'
 SDK_VERSION = __version__
 
 MAX_QUEUE_SIZE = 1000
-LOG_BATCH_SIZE = 100
-LOG_BATCH_INTERVAL = 5.0
 SEND_TIMEOUT = 5
 SEND_RETRIES = 1
 MAX_RETRY_AFTER = 60.0
@@ -37,9 +36,7 @@ MAX_EVENT_BYTES = 900 * 1024
 TRIMMED_FRAMES = 20
 
 EVENT_CONTENT_TYPE = 'application/json'
-LOG_CONTENT_TYPE = 'application/vnd.sentry.items.log+json'
 
-_worker_state = threading.local()
 _start_lock = threading.Lock()
 
 
@@ -54,28 +51,57 @@ if hasattr(os, 'register_at_fork'):
 
 
 def base_url():
-    """The scheme and host that pings and envelopes are sent to, without a trailing slash."""
+    """The scheme and host that telemetry pings are sent to, without a trailing slash."""
     return (cronitor.ingest_url or DEFAULT_INGEST_URL).rstrip('/')
 
 
-def envelope_url():
-    return '{}/api/envelope'.format(base_url())
+def parse_dsn(dsn):
+    """Parse a Sentry-style DSN into ``(ingest_key, envelope_url, normalized_dsn)``.
+
+    Returns None when ``dsn`` is empty or malformed.
+    """
+    if not dsn or not isinstance(dsn, str):
+        return None
+    raw = dsn.strip()
+    if not raw:
+        return None
+    try:
+        parsed = urlparse(raw)
+        port = parsed.port
+    except ValueError:
+        return None
+    if parsed.scheme not in ('http', 'https') or not parsed.hostname or not parsed.username:
+        return None
+    host = '[{}]'.format(parsed.hostname) if ':' in parsed.hostname else parsed.hostname
+    netloc = '{}:{}'.format(host, port) if port is not None else host
+    path = parsed.path.strip('/')
+    if path:
+        parts = path.rsplit('/', 1)
+        if len(parts) == 2:
+            prefix, project_id = '/' + parts[0], parts[1]
+        else:
+            prefix, project_id = '', parts[0]
+    else:
+        prefix, project_id = '', '1'
+    url = '{}://{}{}/api/{}/envelope/'.format(parsed.scheme, netloc, prefix, project_id)
+    public_dsn = '{}://{}@{}{}/{}'.format(parsed.scheme, parsed.username, netloc, prefix, project_id)
+    return parsed.username, url, public_dsn
 
 
 def sdk_info():
     return {'name': SDK_NAME, 'version': SDK_VERSION}
 
 
-def auth_header(api_key):
-    return 'Sentry sentry_key={}, sentry_version=7, sentry_client={}/{}'.format(api_key, SDK_NAME, SDK_VERSION)
+def auth_header(ingest_key):
+    return 'Sentry sentry_key={}, sentry_version=7, sentry_client={}/{}'.format(ingest_key, SDK_NAME, SDK_VERSION)
 
 
-def request_headers(api_key):
+def request_headers(ingest_key):
     return {
         'Content-Type': 'application/x-sentry-envelope',
         'Content-Encoding': 'gzip',
         'User-Agent': 'cronitor-python',
-        'X-Sentry-Auth': auth_header(api_key),
+        'X-Sentry-Auth': auth_header(ingest_key),
     }
 
 
@@ -215,21 +241,12 @@ _EVENT_TRIMS = (
 )
 
 
-def event_envelope(payload, event_id, sent_at=None):
+def event_envelope(payload, event_id, sent_at=None, dsn=None):
     headers = {'event_id': event_id, 'sent_at': format_timestamp(sent_at), 'sdk': sdk_info()}
+    if dsn:
+        headers['dsn'] = dsn
     item = {'type': 'event', 'content_type': EVENT_CONTENT_TYPE}
     return serialize_envelope(headers, [(item, payload)])
-
-
-def log_envelope(records, sent_at=None):
-    headers = {'sent_at': format_timestamp(sent_at), 'sdk': sdk_info()}
-    item = {'type': 'log', 'item_count': len(records), 'content_type': LOG_CONTENT_TYPE}
-    return serialize_envelope(headers, [(item, json_bytes({'items': records}))])
-
-
-def in_worker_thread():
-    """True on the transport thread, so log handlers can ignore records the transport itself causes."""
-    return getattr(_worker_state, 'active', False)
 
 
 def _seconds(value):
@@ -266,39 +283,31 @@ class Transport(object):
     ``dropped`` counts the items lost to a full queue or to a rate limit.
     """
 
-    def __init__(self, send=None, maxsize=MAX_QUEUE_SIZE,
-                 batch_size=LOG_BATCH_SIZE, batch_interval=LOG_BATCH_INTERVAL):
+    def __init__(self, send=None, maxsize=MAX_QUEUE_SIZE):
         self._send = send or self._http_send
         self._maxsize = maxsize
-        self._batch_size = batch_size
-        self._batch_interval = batch_interval
         self._session = None
         self._queue = None
         self._thread = None
         self._pid = None
         self._rate_limited_until = 0.0
         self._reported_rate_limit = False
-        self._reported_missing_key = False
+        self._reported_missing_dsn = False
+        self._reported_invalid_dsn = False
         self.dropped = 0
 
     # caller side
 
-    def submit_event(self, event, api_key=None):
+    def submit_event(self, event, dsn=None):
         """Queue one event dict. Returns False when it was not queued."""
-        api_key = self._api_key(api_key)
-        if not api_key:
+        resolved = self._resolve_dsn(dsn)
+        if resolved is None:
             return False
-        return self._put(('event', envelope_url(), api_key, event['event_id'], event_bytes(event)))
-
-    def submit_log(self, record, api_key=None):
-        """Queue one log record dict. Returns False when it was not queued."""
-        api_key = self._api_key(api_key)
-        if not api_key:
-            return False
-        return self._put(('log', envelope_url(), api_key, record))
+        ingest_key, url, public_dsn = resolved
+        return self._put(('event', url, ingest_key, public_dsn, event['event_id'], event_bytes(event)))
 
     def flush(self, timeout=2.0):
-        """Wait up to ``timeout`` seconds for queued items, including buffered logs, to be sent."""
+        """Wait up to ``timeout`` seconds for queued items to be sent."""
         if self._thread is None or self._pid != os.getpid() or not self._thread.is_alive():
             return True
         deadline = time.monotonic() + timeout
@@ -309,12 +318,20 @@ class Transport(object):
             return False
         return done.wait(max(0.0, deadline - time.monotonic()))
 
-    def _api_key(self, api_key):
-        api_key = api_key or cronitor.api_key
-        if not api_key and not self._reported_missing_key:
-            self._reported_missing_key = True
-            logger.error('No API key detected. Set cronitor.api_key to send exceptions and logs.')
-        return api_key
+    def _resolve_dsn(self, dsn):
+        raw = dsn if dsn is not None else cronitor.dsn
+        if not raw:
+            if not self._reported_missing_dsn:
+                self._reported_missing_dsn = True
+                logger.error('No DSN detected. Set cronitor.dsn or CRONITOR_DSN to capture exceptions and messages.')
+            return None
+        parsed = parse_dsn(raw)
+        if parsed is None:
+            if not self._reported_invalid_dsn:
+                self._reported_invalid_dsn = True
+                logger.error('Invalid Cronitor DSN. Expected https://<ingest_key>@cronitor.link/1.')
+            return None
+        return parsed
 
     def _put(self, item):
         try:
@@ -355,51 +372,21 @@ class Transport(object):
     # worker side
 
     def _run(self, q):
-        _worker_state.active = True
-        buffers = {}
-        deadline = None
         while True:
-            timeout = None if deadline is None else max(0.0, deadline - time.monotonic())
-            try:
-                item = q.get(timeout=timeout)
-            except queue.Empty:
-                self._flush_logs(buffers)
-                deadline = None
-                continue
+            item = q.get()
             try:
                 kind = item[0]
                 if kind == 'event':
-                    _, url, api_key, event_id, payload = item
-                    self._deliver(url, api_key, event_envelope(payload, event_id))
-                elif kind == 'log':
-                    _, url, api_key, record = item
-                    batch = buffers.setdefault((url, api_key), [])
-                    batch.append(record)
-                    if deadline is None:
-                        deadline = time.monotonic() + self._batch_interval
-                    if len(batch) >= self._batch_size:
-                        del buffers[(url, api_key)]
-                        self._deliver(url, api_key, log_envelope(batch), len(batch))
-                        if not buffers:
-                            deadline = None
+                    _, url, ingest_key, public_dsn, event_id, payload = item
+                    self._deliver(url, ingest_key, event_envelope(payload, event_id, dsn=public_dsn))
                 elif kind == 'flush':
-                    self._flush_logs(buffers)
-                    deadline = None
                     item[1].set()
             except Exception as e:
                 logger.warning('Cronitor could not send an envelope: %s', e)
             finally:
                 q.task_done()
 
-    def _flush_logs(self, buffers):
-        while buffers:
-            (url, api_key), batch = buffers.popitem()
-            try:
-                self._deliver(url, api_key, log_envelope(batch), len(batch))
-            except Exception as e:
-                logger.warning('Cronitor could not send logs: %s', e)
-
-    def _deliver(self, url, api_key, body, count=1):
+    def _deliver(self, url, ingest_key, body, count=1):
         """Send one envelope holding ``count`` items, or drop it while rate limited."""
         left = self._rate_limited_until - time.monotonic()
         if left > 0:
@@ -411,20 +398,19 @@ class Transport(object):
                 logger.warning('Cronitor is rate limited for %.0f more seconds; dropping envelopes until then.', left)
             return
         try:
-            response = self._send(url, gzip.compress(body, 6), request_headers(api_key), SEND_TIMEOUT)
+            response = self._send(url, gzip.compress(body, 6), request_headers(ingest_key), SEND_TIMEOUT)
         except Exception as e:
             logger.warning('Cronitor could not send an envelope to %s: %s', url, e)
             return
         status = getattr(response, 'status_code', None)
         if not isinstance(status, int):
-            # a transport stub or an unexpected response object: nothing to act on
             return
         if status == 429:
             delay = _retry_after(response)
             self._rate_limited_until = time.monotonic() + delay
             self._reported_rate_limit = False
             logger.warning('Cronitor rate limited the envelope (HTTP 429); not sending for %.0f seconds.', delay)
-        elif status is not None and status >= 400:
+        elif status >= 400:
             logger.warning('Cronitor rejected an envelope with HTTP %s.', status)
 
     def _http_send(self, url, data, headers, timeout):
@@ -449,16 +435,12 @@ def set_transport(transport):
     return previous
 
 
-def submit_event(event, api_key=None):
-    return _transport.submit_event(event, api_key=api_key)
-
-
-def submit_log(record, api_key=None):
-    return _transport.submit_log(record, api_key=api_key)
+def submit_event(event, dsn=None):
+    return _transport.submit_event(event, dsn=dsn)
 
 
 def flush(timeout=2.0):
-    """Block up to ``timeout`` seconds while queued events and logs are sent."""
+    """Block up to ``timeout`` seconds while queued events are sent."""
     try:
         return _transport.flush(timeout)
     except Exception as e:
