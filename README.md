@@ -306,7 +306,7 @@ errors:
         apps:
             - app_0123456789abcdef
         threshold: 25
-        window: 5 minutes
+        window: 5m
         per: fingerprint
         notify:
             - devops-alert-pagerduty
@@ -424,7 +424,7 @@ Additional settings:
 
 - `cronitor.dsn` (`CRONITOR_DSN`): Error App DSN (`https://<ingest_key>@cronitor.link/1`) used to capture exceptions and messages.
 - `cronitor.release` (`CRONITOR_RELEASE`): Release string attached to captured events.
-- `cronitor.ingest_url` (`CRONITOR_INGEST_URL`): Host for telemetry pings (default `https://cronitor.link`), e.g. `http://localhost:9100` in development.
+- `cronitor.ingest_url` (`CRONITOR_INGEST_URL`): Host for telemetry pings only (default `https://cronitor.link`), e.g. `http://localhost:9100` in development. Error envelopes use the host in `cronitor.dsn`.
 - `cronitor.capture_exceptions`: Module default for `@cronitor.job` auto-capture (default `True`).
 
 ```python

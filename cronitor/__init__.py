@@ -28,7 +28,7 @@ if timeout is not None:
     timeout = int(timeout)
 
 dsn = os.getenv('CRONITOR_DSN', None)
-ingest_url = os.getenv('CRONITOR_INGEST_URL') or ingest.DEFAULT_INGEST_URL
+ingest_url = os.getenv('CRONITOR_INGEST_URL') or ingest.DEFAULT_INGEST_URL  # ping host; envelopes use the DSN host
 release = os.getenv('CRONITOR_RELEASE', None)
 capture_exceptions = True
 
