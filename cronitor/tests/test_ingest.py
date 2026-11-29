@@ -40,31 +40,41 @@ class DsnTests(unittest.TestCase):
     def test_parse_standard_dsn(self):
         self.assertEqual(
             ingest.parse_dsn('https://ing_abc123@cronitor.link/1'),
-            ('ing_abc123', 'https://cronitor.link/api/1/envelope/', 'https://ing_abc123@cronitor.link/1'),
+            ('ing_abc123', 'https://cronitor.link/e', 'https://ing_abc123@cronitor.link/1'),
         )
 
     def test_parse_trailing_slash(self):
         self.assertEqual(
             ingest.parse_dsn('https://ing_abc123@cronitor.link/1/'),
-            ('ing_abc123', 'https://cronitor.link/api/1/envelope/', 'https://ing_abc123@cronitor.link/1'),
+            ('ing_abc123', 'https://cronitor.link/e', 'https://ing_abc123@cronitor.link/1'),
         )
 
     def test_parse_custom_host_and_port(self):
         self.assertEqual(
             ingest.parse_dsn('http://dev_key@localhost:9100/1'),
-            ('dev_key', 'http://localhost:9100/api/1/envelope/', 'http://dev_key@localhost:9100/1'),
+            ('dev_key', 'http://localhost:9100/e', 'http://dev_key@localhost:9100/1'),
         )
 
     def test_parse_ignores_optional_secret(self):
         self.assertEqual(
             ingest.parse_dsn('https://pub_key:secret_ignored@cronitor.link/42'),
-            ('pub_key', 'https://cronitor.link/api/42/envelope/', 'https://pub_key@cronitor.link/42'),
+            ('pub_key', 'https://cronitor.link/e', 'https://pub_key@cronitor.link/42'),
         )
 
     def test_parse_missing_project_defaults_to_1(self):
         self.assertEqual(
             ingest.parse_dsn('https://pub_key@cronitor.link'),
-            ('pub_key', 'https://cronitor.link/api/1/envelope/', 'https://pub_key@cronitor.link/1'),
+            ('pub_key', 'https://cronitor.link/e', 'https://pub_key@cronitor.link/1'),
+        )
+
+    def test_credentials_from_key(self):
+        self.assertEqual(
+            ingest.credentials_from_key('ing_abc123'),
+            ('ing_abc123', 'https://cronitor.link/e', 'https://ing_abc123@cronitor.link/1'),
+        )
+        self.assertEqual(
+            ingest.credentials_from_key('dev_key', 'http://localhost:9100'),
+            ('dev_key', 'http://localhost:9100/e', 'http://dev_key@localhost:9100/1'),
         )
 
     def test_parse_invalid_dsns(self):
@@ -118,12 +128,15 @@ class EventSizeTests(unittest.TestCase):
 
     def setUp(self):
         self._saved_dsn = cronitor.dsn
+        self._saved_ingest_key = getattr(cronitor, 'ingest_key', None)
         cronitor.dsn = FAKE_DSN
+        cronitor.ingest_key = None
         self.send = RecordingSend()
         self.transport = ingest.Transport(send=self.send)
 
     def tearDown(self):
         cronitor.dsn = self._saved_dsn
+        cronitor.ingest_key = getattr(self, '_saved_ingest_key', None)
 
     def sent_event(self, event):
         self.assertTrue(self.transport.submit_event(event))
@@ -218,9 +231,11 @@ class TransportTests(unittest.TestCase):
     def setUp(self):
         self._saved_key = cronitor.api_key
         self._saved_dsn = cronitor.dsn
+        self._saved_ingest_key = cronitor.ingest_key
         self._saved_url = cronitor.ingest_url
         cronitor.api_key = FAKE_API_KEY
         cronitor.dsn = FAKE_DSN
+        cronitor.ingest_key = None
         cronitor.ingest_url = ingest.DEFAULT_INGEST_URL
         self.send = RecordingSend()
         self.transport = ingest.Transport(send=self.send)
@@ -229,6 +244,7 @@ class TransportTests(unittest.TestCase):
         self.transport.flush(1.0)
         cronitor.api_key = self._saved_key
         cronitor.dsn = self._saved_dsn
+        cronitor.ingest_key = self._saved_ingest_key
         cronitor.ingest_url = self._saved_url
 
     def test_event_is_sent_gzipped_with_headers(self):
@@ -236,7 +252,7 @@ class TransportTests(unittest.TestCase):
         self.assertTrue(self.transport.flush(2.0))
         self.assertEqual(len(self.send.calls), 1)
         call = self.send.calls[0]
-        self.assertEqual(call.url, 'https://cronitor.link/api/1/envelope/')
+        self.assertEqual(call.url, 'https://cronitor.link/e')
         self.assertEqual(call.timeout, 5)
         self.assertEqual(call.headers, {
             'Content-Type': 'application/x-sentry-envelope',
@@ -265,9 +281,9 @@ class TransportTests(unittest.TestCase):
         self.transport.submit_event(_event())
         self.transport.flush(2.0)
         self.assertIn('sentry_key=other_key,', self.send.calls[0].headers['X-Sentry-Auth'])
-        self.assertEqual(self.send.calls[0].url, 'https://cronitor.link/api/1/envelope/')
+        self.assertEqual(self.send.calls[0].url, 'https://cronitor.link/e')
         self.assertIn('sentry_key=local_key,', self.send.calls[1].headers['X-Sentry-Auth'])
-        self.assertEqual(self.send.calls[1].url, 'http://localhost:9100/api/1/envelope/')
+        self.assertEqual(self.send.calls[1].url, 'http://localhost:9100/e')
 
     def test_no_dsn_sends_nothing_and_does_not_fall_back_to_api_key(self):
         cronitor.dsn = None
@@ -529,7 +545,7 @@ class LocalCollectorTests(unittest.TestCase):
 
         self.assertEqual(len(self.received), 3)
         method, path, headers, body = self.received[0]
-        self.assertEqual((method, path), ('POST', '/api/1/envelope/'))
+        self.assertEqual((method, path), ('POST', '/e'))
         self.assertEqual(headers['Content-Type'], 'application/x-sentry-envelope')
         self.assertEqual(headers['Content-Encoding'], 'gzip')
         self.assertEqual(headers['User-Agent'], 'cronitor-python')

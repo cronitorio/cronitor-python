@@ -129,12 +129,13 @@ monitor.ping(
 
 Cronitor captures exceptions and messages natively with no extra dependency and sends them from a background thread, so your application is never slowed down or interrupted by the network: requests time out after 5 seconds, failures are logged as warnings, and nothing is ever raised to your code.
 
-Configure `cronitor.dsn` (or the `CRONITOR_DSN` environment variable) using the DSN from an Error App created in the Cronitor dashboard or via `cronitor.ErrorApp.create(...)`:
+Configure `cronitor.ingest_key` using the ingest key from an Error App created in the Cronitor dashboard or via `cronitor.ErrorApp.create(...)`. `cronitor.ingest_url` is optional and defaults to `https://cronitor.link`. Envelopes are posted to `/e`:
 
 ```python
 import cronitor
 
-cronitor.dsn = 'https://<ingest_key>@cronitor.link/1'  # or CRONITOR_DSN
+cronitor.ingest_key = '<ingest_key>'
+# cronitor.ingest_url = 'https://cronitor.link'  # optional
 cronitor.environment = 'production'                    # optional, or CRONITOR_ENVIRONMENT
 cronitor.release = '2.4.1'                             # optional, or CRONITOR_RELEASE
 ```
@@ -168,7 +169,7 @@ monitor.capture_exception()   # inside an except block, defaults to the current 
 monitor.capture_message('Import finished with warnings', level='warning')
 ```
 
-`capture_exception` and `capture_message` return the event id, or `None` if nothing was sent (for example when `cronitor.dsn` is not configured). Events include the exception chain (`raise ... from ...`), stack frames with five lines of source context, the hostname, release, and environment. Local variables are never sent. `fingerprint` accepts a string or a list of strings for custom grouping; omit it to use Cronitor's default grouping.
+`capture_exception` and `capture_message` return the event id, or `None` if nothing was sent (for example when `cronitor.ingest_key` is not configured). Events include the exception chain (`raise ... from ...`), stack frames with five lines of source context, the hostname, release, and environment. Local variables are never sent. `fingerprint` accepts a string or a list of strings for custom grouping; omit it to use Cronitor's default grouping.
 
 Queued events are flushed automatically when the process exits. Call `cronitor.flush(timeout=2.0)` to flush earlier, for example at the end of a serverless handler.
 
@@ -199,11 +200,11 @@ cronitor.api_key = 'apiKey123'
 
 # Create and manage Error Apps
 app = cronitor.ErrorApp.create(name='Billing API')
-print(app.key, app.dsn)
+print(app.key, app.ingest_key, app.ingest_url)
 
 apps = cronitor.ErrorApp.list(page=1, pageSize=50)
 app.update(name='Payments API')
-app.rotate_key()  # refreshes app.dsn; old DSN stops working immediately
+app.rotate_key()  # refreshes app.ingest_key; the old key stops working immediately
 app.delete()
 
 # Query and triage Error Groups
@@ -214,17 +215,6 @@ group.update(status='resolved', env='production')
 
 events = group.events(env='production', limit=25)
 event = group.event(events['data'][0]['event_id'])
-```
-
-#### Already using the Sentry SDK?
-
-Cronitor accepts the Sentry envelope wire format, so `sentry_sdk` works with the same Error App DSN. Bind events to a monitor with a tag:
-
-```python
-import sentry_sdk
-
-sentry_sdk.init(dsn='https://<ingest_key>@cronitor.link/1')
-sentry_sdk.set_tag('cronitor.monitor', 'nightly-job')
 ```
 
 ## Configuring Monitors
@@ -422,9 +412,9 @@ The package needs to be configured with your account's `API key` (for pings and 
 
 Additional settings:
 
-- `cronitor.dsn` (`CRONITOR_DSN`): Error App DSN (`https://<ingest_key>@cronitor.link/1`) used to capture exceptions and messages.
+- `cronitor.ingest_key`: Error App ingest key used to capture exceptions and messages.
 - `cronitor.release` (`CRONITOR_RELEASE`): Release string attached to captured events.
-- `cronitor.ingest_url` (`CRONITOR_INGEST_URL`): Host for telemetry pings only (default `https://cronitor.link`), e.g. `http://localhost:9100` in development. Error envelopes use the host in `cronitor.dsn`.
+- `cronitor.ingest_url` (`CRONITOR_INGEST_URL`): Host for telemetry pings and error envelopes (default `https://cronitor.link`), e.g. `http://localhost:9100` in development. Envelopes are posted to `/e` on this host.
 - `cronitor.capture_exceptions`: Module default for `@cronitor.job` auto-capture (default `True`).
 
 ```python
@@ -434,7 +424,7 @@ import cronitor
 cronitor.api_key = 'apiKey123'
 cronitor.api_version = '2020-10-01'
 cronitor.environment = 'cluster_1_prod'
-cronitor.dsn = 'https://<ingest_key>@cronitor.link/1'
+cronitor.ingest_key = '<ingest_key>'
 cronitor.release = '2.4.1'
 ```
 

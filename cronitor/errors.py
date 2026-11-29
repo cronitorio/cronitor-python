@@ -168,7 +168,7 @@ class ErrorApp(object):
         return True
 
     def rotate_key(self, api_key=None):
-        """Rotate the app's ingest key, refresh ``.dsn`` on this instance, and return ``self``."""
+        """Rotate the app's ingest key, refresh this instance, and return ``self``."""
         key = _require_api_key(api_key or self.api_key)
         timeout = cronitor.timeout or 10
         resp = self._req.post(

@@ -9,7 +9,7 @@ FAKE_API_KEY = 'rest-api-key-123'
 APP_DATA = {
     'key': 'app_0123456789abcdef',
     'name': 'Billing API',
-    'dsn': 'https://ing_abc123@cronitor.link/1',
+    'ingest_key': 'ing_abc123', 'ingest_url': 'https://cronitor.link',
     'created': '2026-10-01T00:00:00Z',
     'updated': '2026-10-01T00:00:00Z',
 }
@@ -47,8 +47,8 @@ class ErrorAppTests(unittest.TestCase):
         app = cronitor.ErrorApp.create(name='Billing API')
         self.assertEqual(app.key, APP_DATA['key'])
         self.assertEqual(app.name, 'Billing API')
-        self.assertEqual(app.dsn, APP_DATA['dsn'])
-        self.assertEqual(app.data.dsn, APP_DATA['dsn'])
+        self.assertEqual(app.ingest_key, APP_DATA['ingest_key'])
+        self.assertEqual(app.data.ingest_url, APP_DATA['ingest_url'])
         args, kwargs = mock_post.call_args
         self.assertEqual(args[0], 'https://cronitor.io/api/error-apps')
         self.assertEqual(kwargs['auth'], (FAKE_API_KEY, ''))
@@ -73,7 +73,7 @@ class ErrorAppTests(unittest.TestCase):
         mock_get.return_value = _mock_response(200, APP_DATA)
         app = cronitor.ErrorApp(APP_DATA['key'])
         self.assertEqual(app.data.name, 'Billing API')
-        self.assertEqual(app.dsn, APP_DATA['dsn'])
+        self.assertEqual(app.ingest_key, APP_DATA['ingest_key'])
         self.assertEqual(mock_get.call_args[0][0], 'https://cronitor.io/api/error-apps/' + APP_DATA['key'])
 
         mock_get.return_value = _mock_response(404, text='Not found')
@@ -100,15 +100,15 @@ class ErrorAppTests(unittest.TestCase):
         self.assertEqual(mock_delete.call_args[0][0], 'https://cronitor.io/api/error-apps/' + APP_DATA['key'])
 
     @patch('cronitor.ErrorApp._req.post')
-    def test_rotate_key_refreshes_dsn_and_returns_instance(self, mock_post):
-        rotated = dict(APP_DATA, dsn='https://ing_new999@cronitor.link/1')
+    def test_rotate_key_refreshes_ingest_key_and_returns_instance(self, mock_post):
+        rotated = dict(APP_DATA, ingest_key='ing_new999')
         mock_post.return_value = _mock_response(200, rotated)
         app = cronitor.ErrorApp(APP_DATA['key'])
         app.data = APP_DATA
         result = app.rotate_key()
         self.assertIs(result, app)
-        self.assertEqual(app.dsn, 'https://ing_new999@cronitor.link/1')
-        self.assertEqual(app.data.dsn, 'https://ing_new999@cronitor.link/1')
+        self.assertEqual(app.ingest_key, 'ing_new999')
+        self.assertEqual(app.data.ingest_key, 'ing_new999')
         self.assertEqual(mock_post.call_args[0][0], 'https://cronitor.io/api/error-apps/%s/rotate-key' % APP_DATA['key'])
 
     def test_missing_api_key_raises_authentication_error(self):
