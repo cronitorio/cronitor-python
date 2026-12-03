@@ -200,21 +200,29 @@ def _base_event(level, monitor, series, tags, extra, fingerprint, env):
 
 
 def _walk_chain(exc_info):
-    """Yield (type, value, tb) newest first, following __cause__, then __context__."""
-    exc_type, exc_value, tb = exc_info
+    """Yield (type, value, tb) newest first.
+
+    After each exception come the members of an exception group, then its
+    __cause__ or, when that is not suppressed, its __context__.
+    """
     seen = set()
-    while exc_type is not None and exc_value is not None and id(exc_value) not in seen:
-        yield exc_type, exc_value, tb
+    pending = [exc_info]
+    while pending:
+        exc_type, exc_value, tb = pending.pop()
+        if exc_type is None or exc_value is None or id(exc_value) in seen:
+            continue
         seen.add(id(exc_value))
-        if exc_value.__cause__ is not None:
-            cause = exc_value.__cause__
-        elif not exc_value.__suppress_context__:
+        yield exc_type, exc_value, tb
+        following = []
+        members = getattr(exc_value, 'exceptions', None)
+        if isinstance(members, (tuple, list)):
+            following.extend(member for member in members if isinstance(member, BaseException))
+        cause = exc_value.__cause__
+        if cause is None and not exc_value.__suppress_context__:
             cause = exc_value.__context__
-        else:
-            cause = None
-        if cause is None:
-            break
-        exc_type, exc_value, tb = type(cause), cause, cause.__traceback__
+        if cause is not None:
+            following.append(cause)
+        pending.extend((type(exc), exc, exc.__traceback__) for exc in reversed(following))
 
 
 def _exception_values(exc_info, mechanism, handled):

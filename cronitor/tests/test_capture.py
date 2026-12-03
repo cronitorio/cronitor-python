@@ -1,3 +1,4 @@
+import builtins
 import json
 import logging
 import os
@@ -139,6 +140,21 @@ class CaptureExceptionTests(CaptureTestCase):
             cronitor.capture_exception(e)
         values = self.only_event()['exception']['values']
         self.assertEqual([v['type'] for v in values], ['TypeError'])
+
+    @unittest.skipUnless(hasattr(builtins, 'ExceptionGroup'), 'needs ExceptionGroup')
+    def test_exception_group_members_are_sent_ahead_of_the_group(self):
+        try:
+            try:
+                raise KeyError('first cause')
+            except KeyError as e:
+                first = e
+            raise ExceptionGroup('unhandled errors in a TaskGroup', [first, ValueError('second cause')])
+        except Exception as e:
+            cronitor.capture_exception(e)
+
+        values = self.only_event()['exception']['values']
+        self.assertEqual([v['type'] for v in values], ['ValueError', 'KeyError', 'ExceptionGroup'])
+        self.assertEqual(values[1]['stacktrace']['frames'][-1]['context_line'].strip(), "raise KeyError('first cause')")
 
     def test_custom_exception_module(self):
         try:

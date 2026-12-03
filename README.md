@@ -173,7 +173,7 @@ monitor.capture_exception()   # inside an except block, defaults to the current 
 monitor.capture_message('Import finished with warnings', level='warning')
 ```
 
-`capture_exception` and `capture_message` return the event id, or `None` if nothing was sent (for example when `cronitor.ingest_key` is not configured). Events include the exception chain (`raise ... from ...`), stack frames with five lines of source context, the hostname, release, and environment. Local variables are never sent. `fingerprint` accepts a string or a list of strings for custom grouping; omit it to use Cronitor's default grouping.
+`capture_exception` and `capture_message` return the event id, or `None` if nothing was sent (for example when `cronitor.ingest_key` is not configured). Events include the exception chain (`raise ... from ...`), the members of an exception group, stack frames with five lines of source context, the hostname, release, and environment. Local variables are never sent. `fingerprint` accepts a string or a list of strings for custom grouping; omit it to use Cronitor's default grouping.
 
 Queued events are flushed automatically when the process exits. Call `cronitor.flush(timeout=2.0)` to flush earlier, for example at the end of a serverless handler.
 
