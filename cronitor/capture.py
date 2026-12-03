@@ -30,6 +30,9 @@ MAX_MESSAGE_LENGTH = 4000
 MAX_TAGS = 50
 MAX_TAG_KEY_LENGTH = 64
 MAX_TAG_VALUE_LENGTH = 400
+MAX_FINGERPRINT_PARTS = 32
+MAX_FINGERPRINT_PART_LENGTH = 1024
+MAX_FIELD_LENGTH = 255
 MAX_CHAINED_EXCEPTIONS = 10
 MAX_FRAMES = 100
 MAX_LINE_LENGTH = 1000
@@ -182,20 +185,18 @@ def _base_event(level, monitor, series, tags, extra, fingerprint, env):
         'timestamp': ingest.format_timestamp(),
         'platform': 'python',
         'level': EVENT_LEVELS.get(_safe_str(level).lower(), 'error'),
-        'server_name': _hostname(),
+        'server_name': _truncate(_hostname(), MAX_FIELD_LENGTH),
         'tags': event_tags,
         'extra': dict(extra or {}),
         'sdk': ingest.sdk_info(),
     }
     if fingerprint is not None:
-        if isinstance(fingerprint, str):
-            event['fingerprint'] = [fingerprint]
-        else:
-            event['fingerprint'] = [_safe_str(part) for part in fingerprint]
+        parts = [fingerprint] if isinstance(fingerprint, str) else list(fingerprint)[:MAX_FINGERPRINT_PARTS]
+        event['fingerprint'] = [_truncate(_safe_str(part), MAX_FINGERPRINT_PART_LENGTH) for part in parts]
     if cronitor.release:
-        event['release'] = _safe_str(cronitor.release)
+        event['release'] = _truncate(_safe_str(cronitor.release), MAX_FIELD_LENGTH)
     if env:
-        event['environment'] = _safe_str(env)
+        event['environment'] = _truncate(_safe_str(env), MAX_FIELD_LENGTH)
     return event
 
 

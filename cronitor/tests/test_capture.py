@@ -344,6 +344,14 @@ class CaptureMessageTests(CaptureTestCase):
         self.assertEqual(event['level'], 'warning')
         self.assertEqual(len(event['message']['formatted']), 4000)
 
+    def test_fingerprint_release_and_environment_are_capped(self):
+        cronitor.release = 'r' * 1000
+        cronitor.environment = 'e' * 1000
+        cronitor.capture_message('m', fingerprint=['f' * 5000] * 40)
+        event = self.only_event()
+        self.assertEqual([len(part) for part in event['fingerprint']], [1024] * 32)
+        self.assertEqual((len(event['release']), len(event['environment'])), (255, 255))
+
     def test_tags_extra_and_bindings(self):
         cronitor.capture_message('hi', monitor='nightly-backup', series='run-1',
                                  tags={'region': 'us-east-1', 'attempt': 2}, extra={'rows': [1, 2], 'obj': object()})
