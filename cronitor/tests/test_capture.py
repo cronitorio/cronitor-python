@@ -447,6 +447,14 @@ class JobTests(CaptureTestCase):
         self.assertEqual(len(self._ping_calls('run')), 1)
         self.assertEqual(len(self._ping_calls('complete')), 1)
 
+    def test_ping_failure_warning_leaves_out_the_api_key(self):
+        self.ping.side_effect = requests.ConnectionError('Max retries exceeded with url: /p/rest-api-key/job')
+        with self.assertLogs('cronitor', 'WARNING') as logs:
+            _successful_job()
+        output = '\n'.join(logs.output)
+        self.assertIn('ConnectionError', output)
+        self.assertNotIn('rest-api-key', output)
+
     def test_ping_failure_still_captures_the_exception(self):
         self.ping.side_effect = requests.ConnectionError('telemetry host down')
         with self.assertRaises(ValueError):

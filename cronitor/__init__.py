@@ -75,7 +75,9 @@ def _safe_ping(monitor, **params):
     try:
         return monitor.ping(**params)
     except Exception as e:
-        logger.warning('Cronitor could not send the %s ping for %s: %s', params.get('state'), monitor.key, e)
+        # the exception text of a failed request holds the ping URL, and so the API key
+        logger.warning('Cronitor could not send the %s ping for %s: %s',
+                       params.get('state'), monitor.key, type(e).__name__)
         return None
 
 
