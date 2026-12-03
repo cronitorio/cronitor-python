@@ -463,6 +463,16 @@ def _job_that_calls_a_failing_job():
     _failing_job()
 
 
+class _HostileError(Exception):
+    def __getattr__(self, name):
+        raise RuntimeError('no attribute access')
+
+
+@cronitor.job('capture-job-test')
+def _job_with_a_hostile_error():
+    raise _HostileError('still the job error')
+
+
 class JobTests(CaptureTestCase):
 
     def setUp(self):
@@ -544,6 +554,11 @@ class JobTests(CaptureTestCase):
         with self.assertRaises(ValueError):
             _job_that_calls_a_failing_job()
         self.assertEqual(self.only_event()['tags']['cronitor.monitor'], 'capture-job-test')
+
+    def test_capture_failure_never_replaces_the_job_error(self):
+        with self.assertLogs('cronitor.capture', 'WARNING'):
+            with self.assertRaises(_HostileError):
+                _job_with_a_hostile_error()
 
     def test_capture_exceptions_false_sends_no_event(self):
         cronitor.capture_exceptions = False

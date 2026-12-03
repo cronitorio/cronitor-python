@@ -82,11 +82,15 @@ def capture_message(message, level='info', *, monitor=None, series=None,
 
 def capture_unhandled(exc, monitor, series, env, mechanism):
     """Send an exception that escaped a monitored run. Does nothing until an ingest key is set."""
-    if not ingest.configured():
+    try:
+        if not ingest.configured():
+            return None
+        sent = getattr(exc, CAPTURED_ATTRIBUTE, None)
+        if sent is not None:
+            return sent
+    except Exception as e:
+        _log.warning('Cronitor could not capture an exception: %s', e)
         return None
-    sent = getattr(exc, CAPTURED_ATTRIBUTE, None)
-    if sent is not None:
-        return sent
     return _capture_exception(exc, monitor=monitor, series=series, env=env, mechanism=mechanism, handled=False)
 
 
