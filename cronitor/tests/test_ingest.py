@@ -1,4 +1,5 @@
 import json
+import multiprocessing
 import os
 import re
 import subprocess
@@ -567,3 +568,13 @@ class LocalCollectorTests(unittest.TestCase):
         method, path, _, _ = self.received[3]
         self.assertEqual(method, 'GET')
         self.assertTrue(path.startswith('/p/%s/local-job?' % FAKE_API_KEY), path)
+
+    @unittest.skipUnless(hasattr(os, 'fork'), 'needs os.fork')
+    def test_event_from_a_multiprocessing_child_is_sent_before_the_child_exits(self):
+        previous = ingest.set_transport(ingest.Transport())
+        self.addCleanup(ingest.set_transport, previous)
+        child = multiprocessing.get_context('fork').Process(target=ingest.submit_event, args=(_event('5' * 32),))
+        child.start()
+        child.join(10)
+        self.assertEqual(child.exitcode, 0)
+        self.assertEqual([path for _, path, _, _ in self.received], ['/e'])

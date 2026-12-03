@@ -12,6 +12,7 @@ import logging
 import math
 import os
 import queue
+import sys
 import threading
 import time
 from datetime import datetime, timezone
@@ -464,6 +465,7 @@ class Transport(object):
 
 _transport = Transport()
 _atexit_registered = False
+_finalizer_pid = None
 
 
 def get_transport():
@@ -500,7 +502,13 @@ def _flush_at_exit():
 
 
 def _register_atexit():
-    global _atexit_registered
+    global _atexit_registered, _finalizer_pid
     if not _atexit_registered:
         _atexit_registered = True
         atexit.register(_flush_at_exit)
+    # a multiprocessing child can leave through os._exit, which skips atexit; the finalizers
+    # registered in that child still run
+    util = sys.modules.get('multiprocessing.util')
+    if util is not None and _finalizer_pid != os.getpid():
+        _finalizer_pid = os.getpid()
+        util.Finalize(None, _flush_at_exit, exitpriority=0)
