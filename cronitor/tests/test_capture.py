@@ -425,6 +425,20 @@ def _job_that_reports():
     return 'ok'
 
 
+@cronitor.job('capture-job-test')
+def _job_that_reports_then_fails():
+    try:
+        raise ValueError('reported by hand')
+    except ValueError as e:
+        cronitor.capture_exception(e, tags={'region': 'us-east-1'})
+        raise
+
+
+@cronitor.job('capture-outer-job-test')
+def _job_that_calls_a_failing_job():
+    _failing_job()
+
+
 class JobTests(CaptureTestCase):
 
     def setUp(self):
@@ -496,6 +510,16 @@ class JobTests(CaptureTestCase):
                 _failing_job()
         error.assert_not_called()
         build.assert_not_called()
+
+    def test_exception_captured_inside_the_job_is_sent_once(self):
+        with self.assertRaises(ValueError):
+            _job_that_reports_then_fails()
+        self.assertEqual(self.only_event()['tags']['region'], 'us-east-1')
+
+    def test_exception_crossing_two_jobs_is_sent_once_for_the_inner_job(self):
+        with self.assertRaises(ValueError):
+            _job_that_calls_a_failing_job()
+        self.assertEqual(self.only_event()['tags']['cronitor.monitor'], 'capture-job-test')
 
     def test_capture_exceptions_false_sends_no_event(self):
         cronitor.capture_exceptions = False

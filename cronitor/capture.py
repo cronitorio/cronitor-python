@@ -22,6 +22,8 @@ _log = logging.getLogger(__name__)
 
 MONITOR_TAG = 'cronitor.monitor'
 SERIES_TAG = 'cronitor.series'
+# set on an exception once it is sent, to the id of its event
+CAPTURED_ATTRIBUTE = '_cronitor_event_id'
 
 MAX_VALUE_LENGTH = 4000
 MAX_MESSAGE_LENGTH = 4000
@@ -79,6 +81,9 @@ def capture_unhandled(exc, monitor, series, env, mechanism):
     """Send an exception that escaped a monitored run. Does nothing until an ingest key is set."""
     if not ingest.configured():
         return None
+    sent = getattr(exc, CAPTURED_ATTRIBUTE, None)
+    if sent is not None:
+        return sent
     return _capture_exception(exc, monitor=monitor, series=series, env=env, mechanism=mechanism, handled=False)
 
 
@@ -92,7 +97,10 @@ def _capture_exception(exc, monitor=None, series=None, level='error', tags=None,
             return None
         event = _base_event(level, monitor, series, tags, extra, fingerprint, env)
         event['exception'] = {'values': _exception_values(exc_info, mechanism, handled)}
-        return _submit_event(event)
+        event_id = _submit_event(event)
+        if event_id is not None:
+            _mark_captured(exc_info[1], event_id)
+        return event_id
     except Exception as e:
         _log.warning('Cronitor could not capture an exception: %s', e)
         return None
@@ -113,6 +121,13 @@ def _submit_event(event):
     if ingest.submit_event(event):
         return event['event_id']
     return None
+
+
+def _mark_captured(exc_value, event_id):
+    try:
+        setattr(exc_value, CAPTURED_ATTRIBUTE, event_id)
+    except Exception:
+        pass
 
 
 def _exc_info(exc):

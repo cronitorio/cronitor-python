@@ -191,6 +191,8 @@ def import_orders():
     ...
 ```
 
+An exception is sent once: if your code already passed it to `capture_exception`, or an inner `@cronitor.job` captured it, it is not sent again when it leaves the job.
+
 Exceptions and messages captured while a `@cronitor.job` runs are bound to that monitor and run automatically via a `ContextVar`. Threads started inside a job do not inherit this binding, so pass `monitor=` and `series=` explicitly to captures made from worker threads (`cronitor.capture.current_job()` returns the active binding).
 
 #### Managing Error Apps and Error Groups
