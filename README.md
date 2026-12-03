@@ -177,6 +177,8 @@ monitor.capture_message('Import finished with warnings', level='warning')
 
 Queued events are flushed automatically when the process exits. Call `cronitor.flush(timeout=2.0)` to flush earlier, for example at the end of a serverless handler.
 
+Events are sent from a background thread. Under uWSGI, threads do not run unless you start it with `--enable-threads` (or `enable-threads = true`), so set that option or no event is sent.
+
 #### Exceptions inside `@cronitor.job`
 
 When a function decorated with `@cronitor.job` raises, the `fail` ping is sent first (best effort) and an unhandled exception event with the full stack trace follows, bound to the same monitor and run series.
