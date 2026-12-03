@@ -91,6 +91,15 @@ class DsnTests(unittest.TestCase):
         self.assertEqual(out.returncode, 0, out.stderr)
         self.assertEqual(out.stdout.decode().strip(), 'https://env_key@cronitor.link/1')
 
+    def test_env_var_sets_ingest_key(self):
+        script = 'import cronitor\nprint(cronitor.ingest_key)\n'
+        env = dict(os.environ, CRONITOR_INGEST_KEY='0123456789abcdef0123456789abcdef')
+        env.pop('CRONITOR_CONFIG', None)
+        out = subprocess.run([sys.executable, '-c', script], cwd=REPO_ROOT, env=env,
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual(out.stdout.decode().strip(), '0123456789abcdef0123456789abcdef')
+
 
 class EnvelopeSerializationTests(unittest.TestCase):
 

@@ -133,13 +133,13 @@ monitor.ping(
 
 Cronitor captures exceptions and messages natively with no extra dependency and sends them from a background thread, so your application is never slowed down or interrupted by the network: requests time out after 5 seconds, failures are logged as warnings, and nothing is ever raised to your code.
 
-Configure `cronitor.ingest_key` using the ingest key from an Error App created in the Cronitor dashboard or via `cronitor.ErrorApp.create(...)`. `cronitor.ingest_url` is optional and defaults to `https://cronitor.link`. Envelopes are posted to `/e`:
+Configure `cronitor.ingest_key` (or the `CRONITOR_INGEST_KEY` environment variable) using the ingest key from an Error App created in the Cronitor dashboard or via `cronitor.ErrorApp.create(...)`. `cronitor.ingest_url` is optional and defaults to `https://cronitor.link`. Envelopes are posted to `/e`:
 
 ```python
 import cronitor
 
-cronitor.ingest_key = '<ingest_key>'
-# cronitor.ingest_url = 'https://cronitor.link'  # optional
+cronitor.ingest_key = '<ingest_key>'                    # or CRONITOR_INGEST_KEY
+# cronitor.ingest_url = 'https://cronitor.link'        # optional, or CRONITOR_INGEST_URL
 cronitor.environment = 'production'                    # optional, or CRONITOR_ENVIRONMENT
 cronitor.release = '2.4.1'                             # optional, or CRONITOR_RELEASE
 ```
@@ -416,7 +416,7 @@ The package needs to be configured with your account's `API key` (for pings and 
 
 Additional settings:
 
-- `cronitor.ingest_key`: Error App ingest key used to capture exceptions and messages.
+- `cronitor.ingest_key` (`CRONITOR_INGEST_KEY`): Error App ingest key used to capture exceptions and messages.
 - `cronitor.release` (`CRONITOR_RELEASE`): Release string attached to captured events.
 - `cronitor.ingest_url` (`CRONITOR_INGEST_URL`): Host for telemetry pings and error envelopes (default `https://cronitor.link`), e.g. `http://localhost:9100` in development. Envelopes are posted to `/e` on this host.
 - `cronitor.capture_exceptions`: Module default for `@cronitor.job` auto-capture (default `True`).
