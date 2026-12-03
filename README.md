@@ -195,6 +195,10 @@ An exception is sent once: if your code already passed it to `capture_exception`
 
 Exceptions and messages captured while a `@cronitor.job` runs are bound to that monitor and run automatically via a `ContextVar`. Threads started inside a job do not inherit this binding, so pass `monitor=` and `series=` explicitly to captures made from worker threads (`cronitor.capture.current_job()` returns the active binding).
 
+#### Exceptions inside Celery tasks
+
+With `cronitor.celery.initialize(app)`, a monitored task that fails sends an unhandled exception event bound to the task's monitor, with the task id as the run series. Errors a task lists in `throws` are expected and are not sent, and a retry sends nothing until the last attempt fails. Captures you make inside a task are bound to it in the same way. `cronitor.capture_exceptions = False` turns the automatic event off.
+
 #### Managing Error Apps and Error Groups
 
 Use `cronitor.ErrorApp` and `cronitor.ErrorGroup` with your REST API key (`cronitor.api_key`):
