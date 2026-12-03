@@ -525,7 +525,7 @@ class JobTests(CaptureTestCase):
         self.assertEqual(values[0]['type'], 'ValueError')
         self.assertEqual(values[0]['value'], 'job exploded')
         self.assertEqual(values[0]['mechanism'], {'type': 'cronitor.job', 'handled': False})
-        self.assertEqual(values[0]['stacktrace']['frames'][-1]['function'], '_failing_job')
+        self.assertEqual([frame['function'] for frame in values[0]['stacktrace']['frames']], ['_failing_job'])
 
     def test_failure_without_an_ingest_key_is_silent(self):
         cronitor.dsn = None

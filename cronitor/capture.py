@@ -253,11 +253,16 @@ def _type_module(exc_type):
 
 def _frames(tb):
     """Frames oldest first, the crash site last. Very deep stacks keep both ends."""
-    entries = list(traceback.walk_tb(tb))
+    entries = [(frame, lineno) for frame, lineno in traceback.walk_tb(tb) if not _is_job_wrapper(frame)]
     if len(entries) > MAX_FRAMES:
         half = MAX_FRAMES // 2
         entries = entries[:half] + entries[-half:]
     return [_frame(frame, lineno) for frame, lineno in entries]
+
+
+def _is_job_wrapper(frame):
+    """True for the frame of the function that ``@cronitor.job`` puts around the job."""
+    return frame.f_code.co_name == 'wrapped' and frame.f_globals.get('__name__') == 'cronitor'
 
 
 def _frame(frame, lineno):
