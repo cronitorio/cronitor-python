@@ -102,8 +102,7 @@ def job(key, env=None, log_output=True, include_output=True, attributes=None, ca
                 _safe_ping(monitor, state=State.FAIL, message=str(e), metrics={'duration': duration}, series=start)
                 should_capture = this.capture_exceptions if capture_exceptions is None else capture_exceptions
                 if should_capture:
-                    capture._capture_exception(e, monitor=key, series=start, env=job_env,
-                                               mechanism='cronitor.job', handled=False)
+                    capture.capture_unhandled(e, monitor=key, series=start, env=job_env, mechanism='cronitor.job')
                 raise e
             finally:
                 capture.unbind_job(token)

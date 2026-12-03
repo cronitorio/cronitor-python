@@ -75,6 +75,13 @@ def capture_message(message, level='info', *, monitor=None, series=None,
                             tags=tags, extra=extra, fingerprint=fingerprint)
 
 
+def capture_unhandled(exc, monitor, series, env, mechanism):
+    """Send an exception that escaped a monitored run. Does nothing until an ingest key is set."""
+    if not ingest.configured():
+        return None
+    return _capture_exception(exc, monitor=monitor, series=series, env=env, mechanism=mechanism, handled=False)
+
+
 # events
 
 def _capture_exception(exc, monitor=None, series=None, level='error', tags=None, extra=None,

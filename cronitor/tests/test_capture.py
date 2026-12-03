@@ -36,9 +36,11 @@ class CaptureTestCase(unittest.TestCase):
 
     def setUp(self):
         self._saved = {name: getattr(cronitor, name) for name in
-                       ('api_key', 'dsn', 'ingest_url', 'environment', 'release', 'capture_exceptions')}
+                       ('api_key', 'dsn', 'ingest_key', 'ingest_url', 'environment', 'release',
+                        'capture_exceptions')}
         cronitor.api_key = 'rest-api-key'
         cronitor.dsn = FAKE_DSN
+        cronitor.ingest_key = None
         cronitor.ingest_url = ingest.DEFAULT_INGEST_URL
         cronitor.environment = None
         cronitor.release = None
@@ -478,6 +480,14 @@ class JobTests(CaptureTestCase):
         self.assertEqual(values[0]['value'], 'job exploded')
         self.assertEqual(values[0]['mechanism'], {'type': 'cronitor.job', 'handled': False})
         self.assertEqual(values[0]['stacktrace']['frames'][-1]['function'], '_failing_job')
+
+    def test_failure_without_an_ingest_key_is_silent(self):
+        cronitor.dsn = None
+        with patch.object(ingest.logger, 'error') as error, patch('cronitor.capture._base_event') as build:
+            with self.assertRaises(ValueError):
+                _failing_job()
+        error.assert_not_called()
+        build.assert_not_called()
 
     def test_capture_exceptions_false_sends_no_event(self):
         cronitor.capture_exceptions = False

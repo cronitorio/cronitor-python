@@ -477,6 +477,11 @@ def set_transport(transport):
     return previous
 
 
+def configured():
+    """True when an ingest key or a DSN is set, valid or not."""
+    return bool(cronitor.ingest_key or cronitor.dsn)
+
+
 def submit_event(event, dsn=None):
     return _transport.submit_event(event, dsn=dsn)
 
