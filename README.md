@@ -260,7 +260,7 @@ cronitor.timeout = 30
 cronitor.apply_config()
 ```
 
-The `cronitor.yaml` file supports four top level keys: `jobs`, `checks`, `heartbeats`, and `errors`. You can configure monitors under each key by defining [monitors](https://cronitor.io/docs/monitor-api#attributes).
+The `cronitor.yaml` file supports four top level keys: `jobs`, `checks`, `heartbeats`, and `errors`. You can configure monitors under each key by defining [monitors](https://cronitor.io/docs/monitor-api#attributes). Monitors under `errors` have `type: 'error'`; their `error` object and `error.*` assertions are described in the [Errors API](https://cronitor.io/docs/errors-api#error-alerting-typeerror-monitors) documentation.
 
 ```yaml
 jobs:
@@ -303,13 +303,14 @@ heartbeats:
             events: true # send alert when the event occurs
 
 errors:
-    billing-error-spikes:
-        trigger: spike
-        apps:
-            - app_0123456789abcdef
-        threshold: 25
-        window: 5m
-        per: fingerprint
+    billing-errors:
+        error: # which error events this monitor watches
+            apps:
+                - app_0123456789abcdef
+            level: [error, fatal]
+        assertions: # when it alerts
+            - error.new = 0
+            - error.group_count < 25 over 5 minutes
         notify:
             - devops-alert-pagerduty
 
@@ -347,10 +348,10 @@ monitors = cronitor.Monitor.put([
     ]
   },
   {
-    'type': 'errors',
+    'type': 'error',
     'key': 'new-billing-errors',
-    'trigger': 'new',
-    'apps': ['app_0123456789abcdef'],
+    'error': {'apps': ['app_0123456789abcdef']},
+    'assertions': ['error.new = 0'],
     'notify': ['devops-alerts-slack']
   }
 ])

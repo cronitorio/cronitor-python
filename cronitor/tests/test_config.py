@@ -38,7 +38,7 @@ class CronitorTests(unittest.TestCase):
         mock.assert_called_once_with(monitors=YAML_DATA, rollback=False, format='yaml')
 
     def test_apply_config_counts_errors_monitors(self):
-        returned = dict(YAML_DATA, errors={'billing-errors': {'trigger': 'new', 'apps': 'all'}})
+        returned = dict(YAML_DATA, errors={'billing-errors': {'assertions': ['error.new = 0']}})
         cronitor.config = YAML_PATH
         with patch('cronitor.Monitor.put', return_value=returned):
             with self.assertLogs('cronitor', 'INFO') as logs:
