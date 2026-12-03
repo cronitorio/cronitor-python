@@ -325,6 +325,7 @@ class Transport(object):
         self._reported_rate_limit = False
         self._reported_missing_dsn = False
         self._reported_invalid_dsn = False
+        self._reported_rejected_key = False
         self.dropped = 0
 
     # caller side
@@ -453,6 +454,10 @@ class Transport(object):
             self._rate_limited_until = time.monotonic() + delay
             self._reported_rate_limit = False
             logger.warning('Cronitor rate limited the envelope (HTTP 429); not sending for %.0f seconds.', delay)
+        elif status in (401, 403):
+            if not self._reported_rejected_key:
+                self._reported_rejected_key = True
+                logger.error('Cronitor rejected the ingest key (HTTP %s). Check cronitor.ingest_key.', status)
         elif status >= 400:
             logger.warning('Cronitor rejected an envelope with HTTP %s.', status)
 

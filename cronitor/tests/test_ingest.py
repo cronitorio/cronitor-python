@@ -332,11 +332,20 @@ class TransportTests(unittest.TestCase):
         self.assertEqual(len(self.send.calls), 2)
 
     def test_error_status_is_logged(self):
-        self.send.responses = [FakeResponse(403)]
+        self.send.responses = [FakeResponse(500)]
         with self.assertLogs('cronitor.ingest', 'WARNING') as logs:
             self.transport.submit_event(_event())
             self.transport.flush(2.0)
-        self.assertIn('403', '\n'.join(logs.output))
+        self.assertIn('500', '\n'.join(logs.output))
+
+    def test_rejected_ingest_key_is_reported_once(self):
+        self.send.responses = [FakeResponse(403), FakeResponse(403)]
+        with self.assertLogs('cronitor.ingest', 'WARNING') as logs:
+            self.transport.submit_event(_event('1' * 32))
+            self.transport.submit_event(_event('2' * 32))
+            self.transport.flush(2.0)
+        self.assertEqual(len(logs.output), 1)
+        self.assertIn('ingest_key', logs.output[0])
 
     def rate_limit_left(self):
         return self.transport._rate_limited_until - time.monotonic()
