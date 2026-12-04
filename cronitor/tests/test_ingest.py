@@ -14,7 +14,7 @@ from cronitor import ingest
 from cronitor.tests.envelope_parser import FakeResponse, RecordingSend, parse_envelope
 
 FAKE_INGEST_KEY = 'ingest_key_1234'
-FAKE_DSN = 'https://%s@cronitor.link/1' % FAKE_INGEST_KEY
+ENVELOPE_DSN = 'https://%s@cronitor.link/1' % FAKE_INGEST_KEY
 FAKE_API_KEY = 'rest-api-key'
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 RFC3339_UTC = re.compile(r'^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z$')
@@ -36,37 +36,7 @@ def _exception_event(exceptions=10, frames=100, line='x' * 1000, extra=None):
     return _event(exception={'values': values}, extra=dict(extra or {}))
 
 
-class DsnTests(unittest.TestCase):
-
-    def test_parse_standard_dsn(self):
-        self.assertEqual(
-            ingest.parse_dsn('https://ing_abc123@cronitor.link/1'),
-            ('ing_abc123', 'https://cronitor.link/e', 'https://ing_abc123@cronitor.link/1'),
-        )
-
-    def test_parse_trailing_slash(self):
-        self.assertEqual(
-            ingest.parse_dsn('https://ing_abc123@cronitor.link/1/'),
-            ('ing_abc123', 'https://cronitor.link/e', 'https://ing_abc123@cronitor.link/1'),
-        )
-
-    def test_parse_custom_host_and_port(self):
-        self.assertEqual(
-            ingest.parse_dsn('http://dev_key@localhost:9100/1'),
-            ('dev_key', 'http://localhost:9100/e', 'http://dev_key@localhost:9100/1'),
-        )
-
-    def test_parse_ignores_optional_secret(self):
-        self.assertEqual(
-            ingest.parse_dsn('https://pub_key:secret_ignored@cronitor.link/42'),
-            ('pub_key', 'https://cronitor.link/e', 'https://pub_key@cronitor.link/42'),
-        )
-
-    def test_parse_missing_project_defaults_to_1(self):
-        self.assertEqual(
-            ingest.parse_dsn('https://pub_key@cronitor.link'),
-            ('pub_key', 'https://cronitor.link/e', 'https://pub_key@cronitor.link/1'),
-        )
+class CredentialsTests(unittest.TestCase):
 
     def test_credentials_from_key(self):
         self.assertEqual(
@@ -78,19 +48,18 @@ class DsnTests(unittest.TestCase):
             ('dev_key', 'http://localhost:9100/e', 'http://dev_key@localhost:9100/1'),
         )
 
-    def test_parse_invalid_dsns(self):
-        for bad in (None, '', '   ', 'not-a-url', 'https://cronitor.link/1',
-                    'https://@cronitor.link/1', 'ftp://key@cronitor.link/1', 'https://key@host:badport/1'):
-            self.assertIsNone(ingest.parse_dsn(bad), bad)
-
-    def test_env_var_sets_dsn(self):
-        script = 'import cronitor\nprint(cronitor.dsn)\n'
+    def test_a_dsn_does_not_configure_capture(self):
+        script = (
+            'import cronitor\n'
+            'print(hasattr(cronitor, "dsn"), cronitor.ingest.configured())\n'
+        )
         env = dict(os.environ, CRONITOR_DSN='https://env_key@cronitor.link/1')
         env.pop('CRONITOR_CONFIG', None)
+        env.pop('CRONITOR_INGEST_KEY', None)
         out = subprocess.run([sys.executable, '-c', script], cwd=REPO_ROOT, env=env,
                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30)
         self.assertEqual(out.returncode, 0, out.stderr)
-        self.assertEqual(out.stdout.decode().strip(), 'https://env_key@cronitor.link/1')
+        self.assertEqual(out.stdout.decode().strip(), 'False False')
 
     def test_env_var_sets_ingest_key(self):
         script = 'import cronitor\nprint(cronitor.ingest_key)\n'
@@ -117,9 +86,9 @@ class EnvelopeSerializationTests(unittest.TestCase):
 
     def test_event_envelope(self):
         payload = ingest.json_bytes(_event())
-        header, items = parse_envelope(ingest.event_envelope(payload, 'a' * 32, dsn=FAKE_DSN), compressed=False)
+        header, items = parse_envelope(ingest.event_envelope(payload, 'a' * 32, dsn=ENVELOPE_DSN), compressed=False)
         self.assertEqual(header['event_id'], 'a' * 32)
-        self.assertEqual(header['dsn'], FAKE_DSN)
+        self.assertEqual(header['dsn'], ENVELOPE_DSN)
         self.assertRegex(header['sent_at'], RFC3339_UTC)
         self.assertEqual(header['sdk'], {'name': 'cronitor-python', 'version': ingest.SDK_VERSION})
         self.assertEqual(len(items), 1)
@@ -137,16 +106,13 @@ class EventSizeTests(unittest.TestCase):
     """The server drops event items over 1 MB, so oversized events are trimmed to 900 KB."""
 
     def setUp(self):
-        self._saved_dsn = cronitor.dsn
-        self._saved_ingest_key = getattr(cronitor, 'ingest_key', None)
-        cronitor.dsn = FAKE_DSN
-        cronitor.ingest_key = None
+        self._saved_ingest_key = cronitor.ingest_key
+        cronitor.ingest_key = FAKE_INGEST_KEY
         self.send = RecordingSend()
         self.transport = ingest.Transport(send=self.send)
 
     def tearDown(self):
-        cronitor.dsn = self._saved_dsn
-        cronitor.ingest_key = getattr(self, '_saved_ingest_key', None)
+        cronitor.ingest_key = self._saved_ingest_key
 
     def sent_event(self, event):
         self.assertTrue(self.transport.submit_event(event))
@@ -240,12 +206,10 @@ class TransportTests(unittest.TestCase):
 
     def setUp(self):
         self._saved_key = cronitor.api_key
-        self._saved_dsn = cronitor.dsn
         self._saved_ingest_key = cronitor.ingest_key
         self._saved_url = cronitor.ingest_url
         cronitor.api_key = FAKE_API_KEY
-        cronitor.dsn = FAKE_DSN
-        cronitor.ingest_key = None
+        cronitor.ingest_key = FAKE_INGEST_KEY
         cronitor.ingest_url = ingest.DEFAULT_INGEST_URL
         self.send = RecordingSend()
         self.transport = ingest.Transport(send=self.send)
@@ -253,7 +217,6 @@ class TransportTests(unittest.TestCase):
     def tearDown(self):
         self.transport.flush(1.0)
         cronitor.api_key = self._saved_key
-        cronitor.dsn = self._saved_dsn
         cronitor.ingest_key = self._saved_ingest_key
         cronitor.ingest_url = self._saved_url
 
@@ -274,7 +237,7 @@ class TransportTests(unittest.TestCase):
         self.assertEqual(call.data[:2], b'\x1f\x8b')
         header, items = parse_envelope(call.data)
         self.assertEqual(header['event_id'], 'a' * 32)
-        self.assertEqual(header['dsn'], FAKE_DSN)
+        self.assertEqual(header['dsn'], ENVELOPE_DSN)
         self.assertEqual(items[0][0]['type'], 'event')
 
     def test_one_envelope_per_event(self):
@@ -285,9 +248,11 @@ class TransportTests(unittest.TestCase):
         for _, items in self.send.envelopes():
             self.assertEqual(len(items), 1)
 
-    def test_dsn_is_taken_at_submit_time(self):
-        self.transport.submit_event(_event(), dsn='https://other_key@cronitor.link/1')
-        cronitor.dsn = 'http://local_key@localhost:9100/1'
+    def test_ingest_key_and_url_are_taken_at_submit_time(self):
+        cronitor.ingest_key = 'other_key'
+        self.transport.submit_event(_event())
+        cronitor.ingest_key = 'local_key'
+        cronitor.ingest_url = 'http://localhost:9100'
         self.transport.submit_event(_event())
         self.transport.flush(2.0)
         self.assertIn('sentry_key=other_key,', self.send.calls[0].headers['X-Sentry-Auth'])
@@ -295,8 +260,8 @@ class TransportTests(unittest.TestCase):
         self.assertIn('sentry_key=local_key,', self.send.calls[1].headers['X-Sentry-Auth'])
         self.assertEqual(self.send.calls[1].url, 'http://localhost:9100/e')
 
-    def test_no_dsn_sends_nothing_and_does_not_fall_back_to_api_key(self):
-        cronitor.dsn = None
+    def test_no_ingest_key_sends_nothing_and_does_not_fall_back_to_api_key(self):
+        cronitor.ingest_key = None
         cronitor.api_key = FAKE_API_KEY
         with self.assertLogs('cronitor.ingest', 'ERROR') as logs:
             for _ in range(3):
@@ -305,12 +270,14 @@ class TransportTests(unittest.TestCase):
         self.transport.flush(1.0)
         self.assertEqual(self.send.calls, [])
 
-    def test_invalid_dsn_sends_nothing_and_is_reported_once(self):
-        cronitor.dsn = 'not-a-valid-dsn'
+    def test_dsn_as_ingest_key_sends_nothing_and_is_reported_once(self):
+        cronitor.ingest_key = 'https://%s@cronitor.link/1' % FAKE_INGEST_KEY
         with self.assertLogs('cronitor.ingest', 'ERROR') as logs:
             for _ in range(3):
                 self.assertFalse(self.transport.submit_event(_event()))
         self.assertEqual(len(logs.output), 1)
+        self.assertIn('cronitor.ingest_key', logs.output[0])
+        self.assertNotIn('DSN', logs.output[0])
         self.transport.flush(1.0)
         self.assertEqual(self.send.calls, [])
 
@@ -493,7 +460,7 @@ class ModuleTransportTests(unittest.TestCase):
             '    sys.stdout.flush()\n'
             '    return R()\n'
             'ingest.set_transport(ingest.Transport(send=send))\n'
-            'cronitor.dsn = "https://k@cronitor.link/1"\n'
+            'cronitor.ingest_key = "k"\n'
             'ingest.submit_event({"event_id": "a" * 32, "level": "info", "message": {"formatted": "bye"}})\n'
         )
         env = dict(os.environ)
@@ -532,9 +499,9 @@ class LocalCollectorTests(unittest.TestCase):
 
         self.server = HTTPServer(('127.0.0.1', 0), Handler)
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
-        self._saved = (cronitor.api_key, cronitor.dsn, cronitor.ingest_url)
+        self._saved = (cronitor.api_key, cronitor.ingest_key, cronitor.ingest_url)
         cronitor.api_key = FAKE_API_KEY
-        cronitor.dsn = 'http://%s@127.0.0.1:%d/1' % (FAKE_INGEST_KEY, self.server.server_port)
+        cronitor.ingest_key = FAKE_INGEST_KEY
         cronitor.ingest_url = 'http://127.0.0.1:%d' % self.server.server_port
         no_proxy = '127.0.0.1,' + os.environ.get('NO_PROXY', os.environ.get('no_proxy', ''))
         env = patch.dict(os.environ, {'NO_PROXY': no_proxy, 'no_proxy': no_proxy})
@@ -544,9 +511,9 @@ class LocalCollectorTests(unittest.TestCase):
     def tearDown(self):
         self.server.shutdown()
         self.server.server_close()
-        cronitor.api_key, cronitor.dsn, cronitor.ingest_url = self._saved
+        cronitor.api_key, cronitor.ingest_key, cronitor.ingest_url = self._saved
 
-    def test_envelopes_use_dsn_and_pings_use_ingest_url(self):
+    def test_envelopes_and_pings_use_ingest_url(self):
         transport = ingest.Transport()
         self.statuses.extend([(200, {}), (429, {'Retry-After': '30', 'X-Sentry-Rate-Limits': '3:error:organization'}),
                               (200, {})])

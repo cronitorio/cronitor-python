@@ -1,7 +1,7 @@
 """Envelope encoding and background transport for exception and message events.
 
-Payloads use the Sentry envelope format and are sent to the endpoint derived
-from ``cronitor.ingest_key`` (or ``cronitor.dsn``) to ``{scheme}://{netloc}/e``.
+Payloads use the Sentry envelope format and are posted to ``/e`` on
+``cronitor.ingest_url``, authenticated with ``cronitor.ingest_key``.
 Sending happens on one daemon thread with a bounded queue, so callers are never
 blocked by the network and never see a transport error.
 """
@@ -56,46 +56,13 @@ def base_url():
     return (cronitor.ingest_url or DEFAULT_INGEST_URL).rstrip('/')
 
 
-def parse_dsn(dsn):
-    """Parse a Sentry-style DSN into ``(ingest_key, envelope_url, normalized_dsn)``.
-
-    Returns None when ``dsn`` is empty or malformed.
-    """
-    if not dsn or not isinstance(dsn, str):
-        return None
-    raw = dsn.strip()
-    if not raw:
-        return None
-    try:
-        parsed = urlparse(raw)
-        port = parsed.port
-    except ValueError:
-        return None
-    if parsed.scheme not in ('http', 'https') or not parsed.hostname or not parsed.username:
-        return None
-    host = '[{}]'.format(parsed.hostname) if ':' in parsed.hostname else parsed.hostname
-    netloc = '{}:{}'.format(host, port) if port is not None else host
-    path = parsed.path.strip('/')
-    if path:
-        parts = path.rsplit('/', 1)
-        if len(parts) == 2:
-            prefix, project_id = '/' + parts[0], parts[1]
-        else:
-            prefix, project_id = '', parts[0]
-    else:
-        prefix, project_id = '', '1'
-    url = '{}://{}{}/e'.format(parsed.scheme, netloc, prefix)
-    public_dsn = '{}://{}@{}{}/{}'.format(parsed.scheme, parsed.username, netloc, prefix, project_id)
-    return parsed.username, url, public_dsn
-
-
-
 def credentials_from_key(key, ingest_url=None):
     """Build ``(ingest_key, envelope_url, internal_dsn)`` from an ingest key and host."""
     if not key or not isinstance(key, str):
         return None
     key = key.strip()
-    if not key:
+    # an ingest key is a bare token, never a URL or a DSN
+    if not key or '/' in key or '@' in key:
         return None
     raw = ingest_url if ingest_url is not None else cronitor.ingest_url
     raw = (raw or DEFAULT_INGEST_URL).strip()
@@ -323,19 +290,19 @@ class Transport(object):
         self._pid = None
         self._rate_limited_until = 0.0
         self._reported_rate_limit = False
-        self._reported_missing_dsn = False
-        self._reported_invalid_dsn = False
+        self._reported_missing_key = False
+        self._reported_invalid_key = False
         self._reported_rejected_key = False
         self.dropped = 0
 
     # caller side
 
-    def submit_event(self, event, dsn=None):
+    def submit_event(self, event):
         """Queue one event dict. Returns False when it was not queued."""
-        resolved = self._resolve_dsn(dsn)
-        if resolved is None:
+        credentials = self._credentials()
+        if credentials is None:
             return False
-        ingest_key, url, public_dsn = resolved
+        ingest_key, url, public_dsn = credentials
         return self._put(('event', url, ingest_key, public_dsn, event['event_id'], event_bytes(event)))
 
     def flush(self, timeout=2.0):
@@ -350,32 +317,18 @@ class Transport(object):
             return False
         return done.wait(max(0.0, deadline - time.monotonic()))
 
-    def _resolve_dsn(self, dsn):
-        if dsn is not None:
-            parsed = parse_dsn(dsn)
-            if parsed is None and not self._reported_invalid_dsn:
-                self._reported_invalid_dsn = True
-                logger.error('Invalid Cronitor DSN. Expected https://<ingest_key>@cronitor.link/1.')
-            return parsed
-        if cronitor.ingest_key:
-            parsed = credentials_from_key(cronitor.ingest_key, cronitor.ingest_url)
-            if parsed is None and not self._reported_invalid_dsn:
-                self._reported_invalid_dsn = True
-                logger.error('Invalid cronitor.ingest_key or cronitor.ingest_url.')
-            return parsed
-        raw = cronitor.dsn
-        if not raw:
-            if not self._reported_missing_dsn:
-                self._reported_missing_dsn = True
+    def _credentials(self):
+        """``(ingest_key, envelope_url, dsn)`` from the current settings, or None when they cannot be used."""
+        if not cronitor.ingest_key:
+            if not self._reported_missing_key:
+                self._reported_missing_key = True
                 logger.error('No ingest_key detected. Set cronitor.ingest_key to capture exceptions and messages.')
             return None
-        parsed = parse_dsn(raw)
-        if parsed is None:
-            if not self._reported_invalid_dsn:
-                self._reported_invalid_dsn = True
-                logger.error('Invalid Cronitor DSN. Expected https://<ingest_key>@cronitor.link/1.')
-            return None
-        return parsed
+        credentials = credentials_from_key(cronitor.ingest_key, cronitor.ingest_url)
+        if credentials is None and not self._reported_invalid_key:
+            self._reported_invalid_key = True
+            logger.error('Invalid cronitor.ingest_key or cronitor.ingest_url.')
+        return credentials
 
     def _put(self, item):
         try:
@@ -485,12 +438,12 @@ def set_transport(transport):
 
 
 def configured():
-    """True when an ingest key or a DSN is set, valid or not."""
-    return bool(cronitor.ingest_key or cronitor.dsn)
+    """True when an ingest key is set, valid or not."""
+    return bool(cronitor.ingest_key)
 
 
-def submit_event(event, dsn=None):
-    return _transport.submit_event(event, dsn=dsn)
+def submit_event(event):
+    return _transport.submit_event(event)
 
 
 def flush(timeout=2.0):

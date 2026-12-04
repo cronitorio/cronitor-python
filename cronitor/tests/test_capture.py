@@ -14,7 +14,7 @@ from cronitor import ingest
 from cronitor.tests.envelope_parser import RecordingSend
 
 FAKE_INGEST_KEY = 'capture_ingest_key_1234'
-FAKE_DSN = 'https://%s@cronitor.link/1' % FAKE_INGEST_KEY
+ENVELOPE_DSN = 'https://%s@cronitor.link/1' % FAKE_INGEST_KEY
 HEX32 = re.compile(r'^[0-9a-f]{32}$')
 RFC3339_UTC = re.compile(r'^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z$')
 FRAME_KEYS = {'filename', 'abs_path', 'function', 'module', 'lineno',
@@ -37,11 +37,10 @@ class CaptureTestCase(unittest.TestCase):
 
     def setUp(self):
         self._saved = {name: getattr(cronitor, name) for name in
-                       ('api_key', 'dsn', 'ingest_key', 'ingest_url', 'environment', 'release',
+                       ('api_key', 'ingest_key', 'ingest_url', 'environment', 'release',
                         'capture_exceptions')}
         cronitor.api_key = 'rest-api-key'
-        cronitor.dsn = FAKE_DSN
-        cronitor.ingest_key = None
+        cronitor.ingest_key = FAKE_INGEST_KEY
         cronitor.ingest_url = ingest.DEFAULT_INGEST_URL
         cronitor.environment = None
         cronitor.release = None
@@ -85,7 +84,7 @@ class CaptureExceptionTests(CaptureTestCase):
         self.assertTrue(cronitor.flush(2.0))
         header, items = self.send.envelopes()[0]
         self.assertEqual(header['event_id'], event_id)
-        self.assertEqual(header['dsn'], FAKE_DSN)
+        self.assertEqual(header['dsn'], ENVELOPE_DSN)
         self.assertEqual([h['type'] for h, _ in items], ['event'])
         event = items[0][1]
         self.assertEqual(event['event_id'], event_id)
@@ -262,8 +261,8 @@ class CaptureExceptionTests(CaptureTestCase):
             self.assertIsNone(cronitor.capture_exception('not an exception'))
         self.assertEqual(self.flushed_events(), [])
 
-    def test_no_dsn_sends_nothing(self):
-        cronitor.dsn = None
+    def test_no_ingest_key_sends_nothing(self):
+        cronitor.ingest_key = None
         try:
             raise ValueError('x')
         except ValueError as e:
@@ -394,7 +393,7 @@ class CaptureMessageTests(CaptureTestCase):
 
 class MonitorCaptureTests(CaptureTestCase):
 
-    def test_monitor_capture_exception_binds_key_env_and_uses_module_dsn(self):
+    def test_monitor_capture_exception_binds_key_env_and_uses_module_ingest_key(self):
         monitor = cronitor.Monitor('nightly-backup', env='staging', api_key='monitor-rest-key')
         try:
             raise ValueError('x')
@@ -514,9 +513,9 @@ class JobTests(CaptureTestCase):
         self.ping.side_effect = lambda **params: order.append('ping:' + params['state'])
         real_submit = ingest.submit_event
 
-        def submit(event, dsn=None):
+        def submit(event):
             order.append('event')
-            return real_submit(event, dsn=dsn)
+            return real_submit(event)
 
         with patch('cronitor.ingest.submit_event', side_effect=submit):
             with self.assertRaises(ValueError):
@@ -538,7 +537,7 @@ class JobTests(CaptureTestCase):
         self.assertEqual([frame['function'] for frame in values[0]['stacktrace']['frames']], ['_failing_job'])
 
     def test_failure_without_an_ingest_key_is_silent(self):
-        cronitor.dsn = None
+        cronitor.ingest_key = None
         with patch.object(ingest.logger, 'error') as error, patch('cronitor.capture._base_event') as build:
             with self.assertRaises(ValueError):
                 _failing_job()
