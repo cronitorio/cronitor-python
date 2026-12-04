@@ -52,8 +52,11 @@ if hasattr(os, 'register_at_fork'):
 
 
 def base_url():
-    """The scheme and host that telemetry pings are sent to, without a trailing slash."""
-    return (cronitor.ingest_url or DEFAULT_INGEST_URL).rstrip('/')
+    """The URL that telemetry pings are sent under: ``cronitor.ingest_url`` with a scheme and no trailing slash."""
+    raw = (cronitor.ingest_url or DEFAULT_INGEST_URL).strip() or DEFAULT_INGEST_URL
+    if '://' not in raw:
+        raw = 'https://' + raw
+    return raw.rstrip('/')
 
 
 def timeout_seconds(value):

@@ -185,6 +185,14 @@ class UrlTests(unittest.TestCase):
         monitor = cronitor.Monitor('my-job', api_key='abc')
         self.assertEqual(monitor._ping_api_url(), 'http://localhost:9100/p/abc/my-job')
 
+    def test_pings_and_envelopes_get_https_and_keep_a_path_prefix(self):
+        for setting, base in (('eu.cronitor.link', 'https://eu.cronitor.link'),
+                              (' https://proxy.example.com/cronitor/ ', 'https://proxy.example.com/cronitor')):
+            cronitor.ingest_url = setting
+            monitor = cronitor.Monitor('my-job', api_key='abc')
+            self.assertEqual(monitor._ping_api_url(), base + '/p/abc/my-job')
+            self.assertEqual(ingest.credentials_from_key('ing_abc123')[1], base + '/e')
+
     def test_env_var_sets_ingest_url(self):
         script = (
             'import cronitor\n'
