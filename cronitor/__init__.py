@@ -10,6 +10,10 @@ import atexit
 import threading
 
 from .monitor import Monitor, YAML
+from .errors import ErrorApp, ErrorGroup
+from . import capture, ingest
+from .ingest import flush
+from .capture import capture_exception, capture_message
 
 logger = logging.getLogger(__name__)
 logger.setLevel(logging.INFO)
@@ -23,6 +27,12 @@ timeout = os.getenv('CRONITOR_TIMEOUT', None)
 if timeout is not None:
     timeout = int(timeout)
 
+ingest_key = os.getenv('CRONITOR_INGEST_KEY', None)
+ingest_url = os.getenv('CRONITOR_INGEST_URL') or ingest.DEFAULT_INGEST_URL
+ingest_timeout = ingest.timeout_seconds(os.getenv('CRONITOR_INGEST_TIMEOUT'))
+release = os.getenv('CRONITOR_RELEASE', None)
+capture_exceptions = True
+
 celerybeat_only = False
 
 # monitor attributes can be synced at process startup
@@ -34,6 +44,12 @@ if this.config:
     this.read_config() # set config vars contained within
 
 class MonitorNotFound(Exception):
+    pass
+
+class ErrorAppNotFound(Exception):
+    pass
+
+class ErrorGroupNotFound(Exception):
     pass
 
 class ConfigValidationError(Exception):
@@ -54,8 +70,18 @@ class State(object):
     COMPLETE = 'complete'
     FAIL = 'fail'
 
-# include_output is deprecated in favor of log_output and can be removed in 5.0 release
-def job(key, env=None, log_output=True, include_output=True, attributes=None):
+def _safe_ping(monitor, **params):
+    """Pings are best effort: a telemetry outage must never stop or fail the job."""
+    try:
+        return monitor.ping(**params)
+    except Exception as e:
+        # the exception text of a failed request holds the ping URL, and so the API key
+        logger.warning('Cronitor could not send the %s ping for %s: %s',
+                       params.get('state'), monitor.key, type(e).__name__)
+        return None
+
+
+def job(key, env=None, log_output=True, include_output=True, attributes=None, capture_exceptions=None):
 
     if type(attributes) is dict:
         attributes['key'] = key
@@ -68,17 +94,24 @@ def job(key, env=None, log_output=True, include_output=True, attributes=None):
 
             monitor = Monitor(key, env=env)
             # use start as the series param to match run/fail/complete correctly
-            monitor.ping(state=State.RUN, series=start)
+            _safe_ping(monitor, state=State.RUN, series=start)
+            job_env = env or this.environment
+            token = capture.bind_job(key, start, job_env)
             try:
                 out = func(*args, **kwargs)
             except Exception as e:
                 duration = datetime.now().timestamp() - start
-                monitor.ping(state=State.FAIL, message=str(e), metrics={'duration': duration}, series=start)
+                _safe_ping(monitor, state=State.FAIL, message=str(e), metrics={'duration': duration}, series=start)
+                should_capture = this.capture_exceptions if capture_exceptions is None else capture_exceptions
+                if should_capture:
+                    capture.capture_unhandled(e, monitor=key, series=start, env=job_env, mechanism='cronitor.job')
                 raise e
+            finally:
+                capture.unbind_job(token)
 
             duration = datetime.now().timestamp() - start
             message = str(out) if all([log_output, include_output]) else None
-            monitor.ping(state=State.COMPLETE, message=message, metrics={'duration': duration}, series=start)
+            _safe_ping(monitor, state=State.COMPLETE, message=message, metrics={'duration': duration}, series=start)
             return out
 
         return wrapped
@@ -102,7 +135,8 @@ def apply_config(rollback=False):
         job_count = len(monitors.get('jobs', []))
         check_count = len(monitors.get('checks', []))
         heartbeat_count = len(monitors.get('heartbeats', []))
-        total_count = sum([job_count, check_count, heartbeat_count])
+        error_count = len(monitors.get('errors', []))
+        total_count = sum([job_count, check_count, heartbeat_count, error_count])
         logger.info('{} monitor{} {}'.format(total_count, 's' if total_count != 1 else '', 'validated.' if rollback else 'synced.',))
         return True
     except (yaml.YAMLError, ConfigValidationError, APIValidationError, APIError, AuthenticationError) as e:

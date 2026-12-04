@@ -2,7 +2,7 @@ import typing
 import datetime
 import humanize
 import logging
-from cronitor import State, Monitor
+from cronitor import State, Monitor, capture
 import cronitor
 import functools
 import shutil
@@ -14,7 +14,7 @@ try:
     import celery
     import celery.beat
     from celery.schedules import crontab, schedule, solar
-    from celery.signals import beat_init, task_prerun, task_failure, task_success, task_retry
+    from celery.signals import beat_init, task_prerun, task_postrun, task_failure, task_success, task_retry
 
     if typing.TYPE_CHECKING:
         from typing import Dict, List, Union, Optional, Tuple
@@ -32,6 +32,10 @@ ping_monitor_before_task = None
 ping_monitor_on_success = None
 ping_monitor_on_failure = None
 ping_monitor_on_retry = None
+unbind_after_task = None
+
+# where a task's request keeps the token of its capture binding
+BINDING_ATTRIBUTE = 'cronitor_capture_binding'
 
 
 def get_headers_from_task(task):  # type: (celery.Task) -> Dict
@@ -53,6 +57,7 @@ def initialize(app, celerybeat_only=False, api_key=None):  # type: (celery.Celer
     global ping_monitor_on_success
     global ping_monitor_on_failure
     global ping_monitor_on_retry
+    global unbind_after_task
 
     def celerybeat_startup(sender, **kwargs):  # type: (celery.beat.Service, Dict) -> None
         # To avoid recursion, since restarting celerybeat will result in this
@@ -152,7 +157,15 @@ def initialize(app, celerybeat_only=False, api_key=None):  # type: (celery.Celer
         else:
             return
 
+        setattr(sender.request, BINDING_ATTRIBUTE, capture.bind_job(monitor.key, sender.request.id, monitor.env))
         monitor.ping(state=State.RUN, series=sender.request.id)
+
+    @task_postrun.connect
+    def unbind_after_task(sender, **kwargs):  # type: (celery.Task, Dict) -> None
+        token = getattr(sender.request, BINDING_ATTRIBUTE, None)
+        if token is not None:
+            setattr(sender.request, BINDING_ATTRIBUTE, None)
+            capture.unbind_job(token)
 
     @task_success.connect
     def ping_monitor_on_success(sender, **kwargs):  # type: (celery.Task, Dict) -> None
@@ -184,7 +197,13 @@ def initialize(app, celerybeat_only=False, api_key=None):  # type: (celery.Celer
         else:
             return
 
-        monitor.ping(state=State.FAIL, series=sender.request.id, message=str(exception))
+        try:
+            monitor.ping(state=State.FAIL, series=sender.request.id, message=str(exception))
+        finally:
+            expected = isinstance(exception, tuple(getattr(sender, 'throws', None) or ()))
+            if cronitor.capture_exceptions and not expected:
+                capture.capture_unhandled(exception, monitor=monitor.key, series=sender.request.id,
+                                          env=monitor.env, mechanism='celery')
 
     @task_retry.connect
     def ping_monitor_on_retry(sender,  # type: celery.Task

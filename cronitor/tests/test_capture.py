@@ -1,0 +1,602 @@
+import builtins
+import json
+import logging
+import os
+import re
+import socket
+import unittest
+
+import requests
+from unittest.mock import patch
+
+import cronitor
+from cronitor import ingest
+from cronitor.tests.envelope_parser import RecordingSend
+
+FAKE_INGEST_KEY = 'capture_ingest_key_1234'
+ENVELOPE_DSN = 'https://%s@cronitor.link/1' % FAKE_INGEST_KEY
+HEX32 = re.compile(r'^[0-9a-f]{32}$')
+RFC3339_UTC = re.compile(r'^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z$')
+FRAME_KEYS = {'filename', 'abs_path', 'function', 'module', 'lineno',
+              'context_line', 'pre_context', 'post_context', 'in_app'}
+
+
+def _inner():
+    raise ValueError('inner boom')
+
+
+def _outer():
+    try:
+        _inner()
+    except ValueError as e:
+        raise RuntimeError('outer boom') from e
+
+
+class CaptureTestCase(unittest.TestCase):
+    """Installs a recording transport and known settings for each test."""
+
+    def setUp(self):
+        self._saved = {name: getattr(cronitor, name) for name in
+                       ('api_key', 'ingest_key', 'ingest_url', 'environment', 'release',
+                        'capture_exceptions')}
+        cronitor.api_key = 'rest-api-key'
+        cronitor.ingest_key = FAKE_INGEST_KEY
+        cronitor.ingest_url = ingest.DEFAULT_INGEST_URL
+        cronitor.environment = None
+        cronitor.release = None
+        cronitor.capture_exceptions = True
+        self.send = RecordingSend()
+        self._previous_transport = ingest.set_transport(ingest.Transport(send=self.send))
+
+    def tearDown(self):
+        ingest.set_transport(self._previous_transport)
+        for name, value in self._saved.items():
+            setattr(cronitor, name, value)
+
+    def flushed_events(self):
+        self.assertTrue(cronitor.flush(2.0))
+        return self.send.events()
+
+    def only_event(self):
+        events = self.flushed_events()
+        self.assertEqual(len(events), 1, events)
+        return events[0]
+
+
+class PackageLoggerTests(unittest.TestCase):
+
+    def test_cronitor_logger_is_stdlib_logger(self):
+        self.assertIsInstance(cronitor.logger, logging.Logger)
+        self.assertIs(cronitor.logger, logging.getLogger('cronitor'))
+        self.assertFalse(hasattr(cronitor, 'LogHandler'))
+        self.assertFalse(hasattr(cronitor, 'service'))
+
+
+class CaptureExceptionTests(CaptureTestCase):
+
+    def test_chained_cause_is_two_values_oldest_first(self):
+        try:
+            _outer()
+        except RuntimeError as e:
+            event_id = cronitor.capture_exception(e)
+
+        self.assertRegex(event_id, HEX32)
+        self.assertTrue(cronitor.flush(2.0))
+        header, items = self.send.envelopes()[0]
+        self.assertEqual(header['event_id'], event_id)
+        self.assertEqual(header['dsn'], ENVELOPE_DSN)
+        self.assertEqual([h['type'] for h, _ in items], ['event'])
+        event = items[0][1]
+        self.assertEqual(event['event_id'], event_id)
+
+        values = event['exception']['values']
+        self.assertEqual([v['type'] for v in values], ['ValueError', 'RuntimeError'])
+        self.assertEqual([v['value'] for v in values], ['inner boom', 'outer boom'])
+        self.assertEqual([v['module'] for v in values], [None, None])
+        for value in values:
+            self.assertEqual(value['mechanism'], {'type': 'generic', 'handled': True})
+
+        cause_frames = values[0]['stacktrace']['frames']
+        self.assertEqual([f['function'] for f in cause_frames], ['_outer', '_inner'])
+        self.assertEqual(cause_frames[-1]['context_line'].strip(), "raise ValueError('inner boom')")
+        self.assertEqual(cause_frames[-1]['pre_context'][-1].strip(), 'def _inner():')
+
+        frames = values[1]['stacktrace']['frames']
+        self.assertEqual([f['function'] for f in frames],
+                         ['test_chained_cause_is_two_values_oldest_first', '_outer'])
+        self.assertEqual(frames[-1]['context_line'].strip(), "raise RuntimeError('outer boom') from e")
+
+        here = os.path.abspath(__file__)
+        for frame in cause_frames + frames:
+            self.assertEqual(set(frame), FRAME_KEYS)
+            self.assertEqual(frame['abs_path'], here)
+            self.assertEqual(frame['filename'], os.path.join('cronitor', 'tests', 'test_capture.py'))
+            self.assertEqual(frame['module'], __name__)
+            self.assertIsInstance(frame['lineno'], int)
+            self.assertTrue(frame['in_app'])
+            self.assertEqual(len(frame['pre_context']), 5)
+            self.assertLessEqual(len(frame['post_context']), 5)
+            self.assertNotIn('vars', frame)
+
+    def test_implicit_context_is_chained(self):
+        try:
+            try:
+                raise KeyError('first')
+            except KeyError:
+                raise TypeError('second')
+        except TypeError as e:
+            cronitor.capture_exception(e)
+        values = self.only_event()['exception']['values']
+        self.assertEqual([v['type'] for v in values], ['KeyError', 'TypeError'])
+
+    def test_raise_from_none_suppresses_context(self):
+        try:
+            try:
+                raise KeyError('first')
+            except KeyError:
+                raise TypeError('second') from None
+        except TypeError as e:
+            cronitor.capture_exception(e)
+        values = self.only_event()['exception']['values']
+        self.assertEqual([v['type'] for v in values], ['TypeError'])
+
+    @unittest.skipUnless(hasattr(builtins, 'ExceptionGroup'), 'needs ExceptionGroup')
+    def test_exception_group_members_are_sent_ahead_of_the_group(self):
+        try:
+            try:
+                raise KeyError('first cause')
+            except KeyError as e:
+                first = e
+            raise ExceptionGroup('unhandled errors in a TaskGroup', [first, ValueError('second cause')])
+        except Exception as e:
+            cronitor.capture_exception(e)
+
+        values = self.only_event()['exception']['values']
+        self.assertEqual([v['type'] for v in values], ['ValueError', 'KeyError', 'ExceptionGroup'])
+        self.assertEqual(values[1]['stacktrace']['frames'][-1]['context_line'].strip(), "raise KeyError('first cause')")
+
+    def test_custom_exception_module(self):
+        try:
+            raise cronitor.APIError('nope')
+        except cronitor.APIError as e:
+            cronitor.capture_exception(e)
+        value = self.only_event()['exception']['values'][0]
+        self.assertEqual(value['type'], 'APIError')
+        self.assertEqual(value['module'], 'cronitor')
+
+    def test_library_frames_are_not_in_app(self):
+        try:
+            json.loads('{not json')
+        except ValueError as e:
+            cronitor.capture_exception(e)
+        frames = self.only_event()['exception']['values'][-1]['stacktrace']['frames']
+        self.assertTrue(frames[0]['in_app'])
+        self.assertTrue(frames[-1]['abs_path'].endswith(os.path.join('json', 'decoder.py')))
+        self.assertFalse(frames[-1]['in_app'])
+        self.assertEqual(frames[-1]['module'], 'json.decoder')
+
+    def test_in_app_rules(self):
+        from cronitor.capture import _in_app
+        self.assertFalse(_in_app('/venv/lib/python3.8/site-packages/requests/api.py'))
+        self.assertFalse(_in_app('/usr/lib/python3/dist-packages/yaml/__init__.py'))
+        self.assertFalse(_in_app(json.__file__))
+        self.assertFalse(_in_app('<frozen importlib._bootstrap>'))
+        self.assertTrue(_in_app('/srv/app/jobs/nightly.py'))
+
+    def test_defaults_to_current_exception(self):
+        try:
+            raise LookupError('current')
+        except LookupError:
+            event_id = cronitor.capture_exception()
+        event = self.only_event()
+        self.assertEqual(event['event_id'], event_id)
+        self.assertEqual(event['exception']['values'][0]['type'], 'LookupError')
+
+    def test_no_current_exception_sends_nothing(self):
+        self.assertIsNone(cronitor.capture_exception())
+        self.assertEqual(self.flushed_events(), [])
+
+    def test_event_fields(self):
+        cronitor.environment = 'production'
+        cronitor.release = '1.2.3'
+        try:
+            raise ValueError('x')
+        except ValueError as e:
+            cronitor.capture_exception(e, level='fatal')
+        event = self.only_event()
+        self.assertRegex(event['timestamp'], RFC3339_UTC)
+        self.assertEqual(event['platform'], 'python')
+        self.assertEqual(event['level'], 'fatal')
+        self.assertEqual(event['server_name'], socket.gethostname())
+        self.assertEqual(event['environment'], 'production')
+        self.assertEqual(event['release'], '1.2.3')
+        self.assertEqual(event['sdk'], {'name': 'cronitor-python', 'version': ingest.SDK_VERSION})
+        self.assertEqual(event['tags'], {})
+        self.assertEqual(event['extra'], {})
+        self.assertNotIn('fingerprint', event)
+
+    def test_fingerprint_string_and_list(self):
+        try:
+            raise ValueError('a')
+        except ValueError as e:
+            cronitor.capture_exception(e, fingerprint='custom-group')
+        try:
+            raise ValueError('b')
+        except ValueError as e:
+            cronitor.capture_exception(e, fingerprint=['billing', 'timeout', 504])
+        first, second = self.flushed_events()
+        self.assertEqual(first['fingerprint'], ['custom-group'])
+        self.assertEqual(second['fingerprint'], ['billing', 'timeout', '504'])
+
+    def test_optional_fields_omitted_when_unset(self):
+        cronitor.capture_message('hello')
+        event = self.only_event()
+        self.assertNotIn('environment', event)
+        self.assertNotIn('release', event)
+        self.assertNotIn('fingerprint', event)
+
+    def test_value_is_truncated(self):
+        try:
+            raise ValueError('v' * 5000)
+        except ValueError as e:
+            cronitor.capture_exception(e)
+        self.assertEqual(len(self.only_event()['exception']['values'][0]['value']), 4000)
+
+    def test_deep_recursion_keeps_both_ends(self):
+        def recurse(n):
+            if n == 0:
+                raise ValueError('bottom')
+            return recurse(n - 1)
+        try:
+            recurse(300)
+        except ValueError as e:
+            cronitor.capture_exception(e)
+        frames = self.only_event()['exception']['values'][0]['stacktrace']['frames']
+        self.assertLessEqual(len(frames), 100)
+        self.assertEqual(frames[0]['function'], 'test_deep_recursion_keeps_both_ends')
+        self.assertEqual(frames[-1]['context_line'].strip(), "raise ValueError('bottom')")
+
+    def test_not_an_exception_sends_nothing(self):
+        with self.assertLogs('cronitor.capture', 'WARNING'):
+            self.assertIsNone(cronitor.capture_exception('not an exception'))
+        self.assertEqual(self.flushed_events(), [])
+
+    def test_no_ingest_key_sends_nothing(self):
+        cronitor.ingest_key = None
+        try:
+            raise ValueError('x')
+        except ValueError as e:
+            with self.assertLogs('cronitor.ingest', 'ERROR'):
+                self.assertIsNone(cronitor.capture_exception(e))
+        self.assertEqual(self.flushed_events(), [])
+
+    def test_huge_extra_is_dropped_to_fit_the_size_limit(self):
+        try:
+            raise ValueError('x')
+        except ValueError as e:
+            event_id = cronitor.capture_exception(e, extra={'blob': 'x' * 2000000})
+        self.assertRegex(event_id, HEX32)
+        event = self.only_event()
+        self.assertEqual(event['extra'], {'_trimmed': 'source context dropped; extra dropped: event over 900 KB'})
+        frame = event['exception']['values'][0]['stacktrace']['frames'][-1]
+        self.assertEqual(frame['context_line'].strip(), "raise ValueError('x')")
+        self.assertNotIn('pre_context', frame)
+
+    def test_many_chained_frames_are_trimmed_to_fit(self):
+        def recurse(n, i):
+            if n == 0:
+                raise ValueError('bottom %d' % i)
+            return recurse(n - 1, i)
+
+        def chain(i):
+            try:
+                recurse(150, i)
+            except ValueError as e:
+                if i == 0:
+                    raise
+                try:
+                    chain(i - 1)
+                except ValueError as cause:
+                    raise e from cause
+
+        try:
+            chain(9)
+        except ValueError as e:
+            with patch('cronitor.ingest.MAX_EVENT_BYTES', 60000):
+                cronitor.capture_exception(e, extra={'batch': 42})
+        self.assertTrue(cronitor.flush(2.0))
+        item_header, event = self.send.items('event')[0]
+        self.assertLessEqual(item_header['length'], 60000)
+        values = event['exception']['values']
+        self.assertEqual(len(values), 10)
+        for value in values:
+            frames = value['stacktrace']['frames']
+            self.assertEqual(len(frames), 20)
+            self.assertEqual(frames[-1]['context_line'].strip(), "raise ValueError('bottom %d' % i)")
+        self.assertTrue(event['extra']['_trimmed'].startswith(
+            'source context dropped; extra dropped; frames cut to the last 20 per exception'))
+
+
+class CaptureMessageTests(CaptureTestCase):
+
+    def test_message_event(self):
+        event_id = cronitor.capture_message('disk almost full')
+        self.assertTrue(cronitor.flush(2.0))
+        header, items = self.send.envelopes()[0]
+        self.assertEqual(header['event_id'], event_id)
+        event = items[0][1]
+        self.assertEqual(event['message'], {'formatted': 'disk almost full'})
+        self.assertEqual(event['level'], 'info')
+        self.assertNotIn('exception', event)
+        self.assertNotIn('fingerprint', event)
+
+    def test_fingerprint_string_and_list(self):
+        cronitor.capture_message('first', fingerprint='disk-warning')
+        cronitor.capture_message('second', fingerprint=['disk', '/var'])
+        first, second = self.flushed_events()
+        self.assertEqual(first['fingerprint'], ['disk-warning'])
+        self.assertEqual(second['fingerprint'], ['disk', '/var'])
+
+    def test_level_and_truncation(self):
+        cronitor.capture_message('m' * 5000, level='warning')
+        event = self.only_event()
+        self.assertEqual(event['level'], 'warning')
+        self.assertEqual(len(event['message']['formatted']), 4000)
+
+    def test_fingerprint_release_and_environment_are_capped(self):
+        cronitor.release = 'r' * 1000
+        cronitor.environment = 'e' * 1000
+        cronitor.capture_message('m', fingerprint=['f' * 5000] * 40)
+        event = self.only_event()
+        self.assertEqual([len(part) for part in event['fingerprint']], [1024] * 32)
+        self.assertEqual((len(event['release']), len(event['environment'])), (255, 255))
+
+    def test_tags_extra_and_bindings(self):
+        cronitor.capture_message('hi', monitor='nightly-backup', series='run-1',
+                                 tags={'region': 'us-east-1', 'attempt': 2}, extra={'rows': [1, 2], 'obj': object()})
+        event = self.only_event()
+        self.assertEqual(event['tags'], {
+            'cronitor.monitor': 'nightly-backup',
+            'cronitor.series': 'run-1',
+            'region': 'us-east-1',
+            'attempt': '2',
+        })
+        self.assertEqual(event['extra']['rows'], [1, 2])
+        self.assertTrue(event['extra']['obj'].startswith('<object object'))
+
+    def test_extra_with_non_finite_floats_and_cycles_is_valid_json(self):
+        circular = {'name': 'loop'}
+        circular['self'] = circular
+        cronitor.capture_message('hi', extra={'ratio': float('nan'), 'nested': {'limit': float('-inf')},
+                                              'circular': circular, 'pairs': {(1, 2): 'tuple key', 'ok': 1}})
+        extra = self.only_event()['extra']
+        self.assertEqual(extra['ratio'], 'nan')
+        self.assertEqual(extra['nested'], {'limit': '-inf'})
+        self.assertEqual(extra['circular']['name'], 'loop')
+        self.assertEqual(extra['pairs'], {'ok': 1})
+
+    def test_binding_tags_from_tags_dict(self):
+        cronitor.capture_message('hi', tags={'cronitor.monitor': 'from-tags'})
+        self.assertEqual(self.only_event()['tags'], {'cronitor.monitor': 'from-tags'})
+
+    def test_tags_are_capped_and_bindings_kept(self):
+        tags = {'t%02d' % i: 'v' for i in range(80)}
+        tags['long'] = 'x' * 1000
+        tags['k' * 100] = 'y'
+        cronitor.capture_message('hi', monitor='m', series='s', tags=tags)
+        event_tags = self.only_event()['tags']
+        self.assertEqual(len(event_tags), 50)
+        self.assertEqual(event_tags['cronitor.monitor'], 'm')
+        self.assertEqual(event_tags['cronitor.series'], 's')
+        self.assertTrue(all(len(k) <= 64 and len(v) <= 400 for k, v in event_tags.items()))
+
+
+class MonitorCaptureTests(CaptureTestCase):
+
+    def test_monitor_capture_exception_binds_key_env_and_uses_module_ingest_key(self):
+        monitor = cronitor.Monitor('nightly-backup', env='staging', api_key='monitor-rest-key')
+        try:
+            raise ValueError('x')
+        except ValueError:
+            event_id = monitor.capture_exception(series='abc', tags={'a': 'b'}, fingerprint='fp-1')
+        event = self.only_event()
+        self.assertEqual(event['event_id'], event_id)
+        self.assertEqual(event['environment'], 'staging')
+        self.assertEqual(event['tags'], {'cronitor.monitor': 'nightly-backup', 'cronitor.series': 'abc', 'a': 'b'})
+        self.assertEqual(event['fingerprint'], ['fp-1'])
+        self.assertIn('sentry_key=%s,' % FAKE_INGEST_KEY, self.send.calls[0].headers['X-Sentry-Auth'])
+
+    def test_monitor_capture_message(self):
+        cronitor.environment = 'production'
+        cronitor.Monitor('heartbeat').capture_message('checked in', level='warning', fingerprint=['hb'])
+        event = self.only_event()
+        self.assertEqual(event['message'], {'formatted': 'checked in'})
+        self.assertEqual(event['level'], 'warning')
+        self.assertEqual(event['environment'], 'production')
+        self.assertEqual(event['tags'], {'cronitor.monitor': 'heartbeat'})
+        self.assertEqual(event['fingerprint'], ['hb'])
+
+
+@cronitor.job('capture-job-test')
+def _successful_job():
+    return 'done'
+
+
+@cronitor.job('capture-job-test')
+def _failing_job():
+    raise ValueError('job exploded')
+
+
+@cronitor.job('capture-job-test', capture_exceptions=False)
+def _failing_job_no_capture():
+    raise ValueError('not captured')
+
+
+@cronitor.job('capture-job-test', capture_exceptions=True)
+def _failing_job_force_capture():
+    raise ValueError('force captured')
+
+
+@cronitor.job('capture-job-test', env='staging')
+def _job_that_reports():
+    cronitor.capture_message('inside the job')
+    try:
+        raise KeyError('handled inside')
+    except KeyError as e:
+        cronitor.capture_exception(e)
+    cronitor.capture_message('other monitor', monitor='someone-else')
+    return 'ok'
+
+
+@cronitor.job('capture-job-test')
+def _job_that_reports_then_fails():
+    try:
+        raise ValueError('reported by hand')
+    except ValueError as e:
+        cronitor.capture_exception(e, tags={'region': 'us-east-1'})
+        raise
+
+
+@cronitor.job('capture-outer-job-test')
+def _job_that_calls_a_failing_job():
+    _failing_job()
+
+
+class _HostileError(Exception):
+    def __getattr__(self, name):
+        raise RuntimeError('no attribute access')
+
+
+@cronitor.job('capture-job-test')
+def _job_with_a_hostile_error():
+    raise _HostileError('still the job error')
+
+
+class JobTests(CaptureTestCase):
+
+    def setUp(self):
+        super().setUp()
+        patcher = patch('cronitor.Monitor.ping')
+        self.ping = patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def _ping_calls(self, state):
+        return [c for c in self.ping.call_args_list if c.kwargs.get('state') == state]
+
+    def test_success_sends_no_event(self):
+        self.assertEqual(_successful_job(), 'done')
+        self.assertEqual(len(self._ping_calls('complete')), 1)
+        self.assertEqual(self.flushed_events(), [])
+
+    def test_ping_failures_never_reach_the_job(self):
+        self.ping.side_effect = requests.ConnectionError('telemetry host down')
+        self.assertEqual(_successful_job(), 'done')
+        self.assertEqual(len(self._ping_calls('run')), 1)
+        self.assertEqual(len(self._ping_calls('complete')), 1)
+
+    def test_ping_failure_warning_leaves_out_the_api_key(self):
+        self.ping.side_effect = requests.ConnectionError('Max retries exceeded with url: /p/rest-api-key/job')
+        with self.assertLogs('cronitor', 'WARNING') as logs:
+            _successful_job()
+        output = '\n'.join(logs.output)
+        self.assertIn('ConnectionError', output)
+        self.assertNotIn('rest-api-key', output)
+
+    def test_ping_failure_still_captures_the_exception(self):
+        self.ping.side_effect = requests.ConnectionError('telemetry host down')
+        with self.assertRaises(ValueError):
+            _failing_job()
+        self.assertEqual(self.only_event()['exception']['values'][-1]['type'], 'ValueError')
+
+    def test_failure_sends_fail_ping_then_unhandled_event_with_same_series(self):
+        order = []
+        self.ping.side_effect = lambda **params: order.append('ping:' + params['state'])
+        real_submit = ingest.submit_event
+
+        def submit(event):
+            order.append('event')
+            return real_submit(event)
+
+        with patch('cronitor.ingest.submit_event', side_effect=submit):
+            with self.assertRaises(ValueError):
+                _failing_job()
+
+        self.assertEqual(order, ['ping:run', 'ping:fail', 'event'])
+        fail = self._ping_calls('fail')[0]
+        series = fail.kwargs['series']
+        self.assertEqual(self._ping_calls('run')[0].kwargs['series'], series)
+
+        event = self.only_event()
+        self.assertEqual(event['level'], 'error')
+        self.assertEqual(event['tags'], {'cronitor.monitor': 'capture-job-test', 'cronitor.series': str(series)})
+        values = event['exception']['values']
+        self.assertEqual(len(values), 1)
+        self.assertEqual(values[0]['type'], 'ValueError')
+        self.assertEqual(values[0]['value'], 'job exploded')
+        self.assertEqual(values[0]['mechanism'], {'type': 'cronitor.job', 'handled': False})
+        self.assertEqual([frame['function'] for frame in values[0]['stacktrace']['frames']], ['_failing_job'])
+
+    def test_failure_without_an_ingest_key_is_silent(self):
+        cronitor.ingest_key = None
+        with patch.object(ingest.logger, 'error') as error, patch('cronitor.capture._base_event') as build:
+            with self.assertRaises(ValueError):
+                _failing_job()
+        error.assert_not_called()
+        build.assert_not_called()
+
+    def test_exception_captured_inside_the_job_is_sent_once(self):
+        with self.assertRaises(ValueError):
+            _job_that_reports_then_fails()
+        self.assertEqual(self.only_event()['tags']['region'], 'us-east-1')
+
+    def test_exception_crossing_two_jobs_is_sent_once_for_the_inner_job(self):
+        with self.assertRaises(ValueError):
+            _job_that_calls_a_failing_job()
+        self.assertEqual(self.only_event()['tags']['cronitor.monitor'], 'capture-job-test')
+
+    def test_capture_failure_never_replaces_the_job_error(self):
+        with self.assertLogs('cronitor.capture', 'WARNING'):
+            with self.assertRaises(_HostileError):
+                _job_with_a_hostile_error()
+
+    def test_capture_exceptions_false_sends_no_event(self):
+        cronitor.capture_exceptions = False
+        with self.assertRaises(ValueError):
+            _failing_job()
+        self.assertEqual(len(self._ping_calls('fail')), 1)
+        self.assertEqual(self.flushed_events(), [])
+
+    def test_decorator_capture_exceptions_overrides_module_default(self):
+        with self.assertRaises(ValueError):
+            _failing_job_no_capture()
+        self.assertEqual(len(self._ping_calls('fail')), 1)
+        self.assertEqual(self.flushed_events(), [])
+
+        cronitor.capture_exceptions = False
+        with self.assertRaises(ValueError):
+            _failing_job_force_capture()
+        self.assertEqual(self.only_event()['exception']['values'][0]['value'], 'force captured')
+
+    def test_captures_inside_a_job_bind_to_the_run(self):
+        cronitor.environment = 'production'
+        self.assertEqual(_job_that_reports(), 'ok')
+        series = str(self._ping_calls('run')[0].kwargs['series'])
+        bound = {'cronitor.monitor': 'capture-job-test', 'cronitor.series': series}
+
+        events = self.flushed_events()
+        self.assertEqual(len(events), 3)
+        message, handled, other = events
+        self.assertEqual(message['tags'], bound)
+        self.assertEqual(message['environment'], 'staging')
+        self.assertEqual(handled['tags'], bound)
+        self.assertEqual(handled['exception']['values'][0]['mechanism'], {'type': 'generic', 'handled': True})
+        self.assertEqual(other['tags'], {'cronitor.monitor': 'someone-else'})
+        self.assertEqual(other['environment'], 'production')
+
+    def test_binding_ends_with_the_job(self):
+        _successful_job()
+        with self.assertRaises(ValueError):
+            _failing_job()
+        self.assertIsNone(cronitor.capture.current_job())
+        cronitor.capture_message('after the job')
+        self.assertEqual(self.flushed_events()[-1]['tags'], {})

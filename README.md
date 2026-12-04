@@ -5,9 +5,10 @@
 
 In this guide:
 
-- [Installation](#Installation)
+- [Installation](#installation)
 - [Monitoring Background Jobs](#monitoring-background-jobs)
 - [Sending Telemetry Events](#sending-telemetry-events)
+- [Error Tracking](#error-tracking)
 - [Configuring Monitors](#configuring-monitors)
 - [Package Configuration & Env Vars](#package-configuration)
 - [Command Line Usage](#command-line-usage)
@@ -128,6 +129,108 @@ monitor.ping(
 
 `metrics` accepts any metric name and value.
 
+## Error Tracking
+
+Cronitor captures exceptions and messages natively with no extra dependency and sends them from a background thread, so your application is never slowed down or interrupted by the network: requests time out after `cronitor.ingest_timeout` seconds (default 5), and nothing is ever raised to your code. A send that fails is logged as a warning once; later failures are not logged until a send succeeds.
+
+Configure `cronitor.ingest_key` (or the `CRONITOR_INGEST_KEY` environment variable) using the ingest key from an Error App created in the Cronitor dashboard or via `cronitor.ErrorApp.create(...)`. `cronitor.ingest_url` is optional and defaults to `https://cronitor.link`. It is the host for both telemetry pings and error events, so setting it once moves both. EU accounts set it to `https://eu.cronitor.link`:
+
+```python
+import cronitor
+
+cronitor.ingest_key = '<ingest_key>'                    # or CRONITOR_INGEST_KEY
+# cronitor.ingest_url = 'https://eu.cronitor.link'     # EU accounts only, or CRONITOR_INGEST_URL
+cronitor.environment = 'production'                    # optional, or CRONITOR_ENVIRONMENT
+cronitor.release = '2.4.1'                             # optional, or CRONITOR_RELEASE
+```
+
+#### Capturing exceptions and messages
+
+```python
+try:
+    import_orders()
+except Exception as e:
+    cronitor.capture_exception(
+        e,
+        monitor='import-orders',
+        level='error',
+        tags={'region': 'us-east-1'},
+        extra={'batch': 42},
+        fingerprint=['import-orders', 'timeout'],
+    )
+
+cronitor.capture_message(
+    'Disk 90% full',
+    level='warning',
+    tags={'host': 'worker-1'},
+    extra={'mount': '/var'},
+    fingerprint='disk-space-warning',
+)
+
+# bound to a monitor and its environment
+monitor = cronitor.Monitor('import-orders')
+monitor.capture_exception()   # inside an except block, defaults to the current exception
+monitor.capture_message('Import finished with warnings', level='warning')
+```
+
+`capture_exception` and `capture_message` return the event id, or `None` if nothing was sent (for example when `cronitor.ingest_key` is not configured). Events include the exception chain (`raise ... from ...`), the members of an exception group, stack frames with five lines of source context, the hostname, release, and environment. Local variables are never sent. `fingerprint` accepts a string or a list of strings for custom grouping; omit it to use Cronitor's default grouping.
+
+Queued events are flushed automatically when the process exits. Call `cronitor.flush(timeout=2.0)` to flush earlier, for example at the end of a serverless handler.
+
+Events are sent from a background thread. Under uWSGI, threads do not run unless you start it with `--enable-threads` (or `enable-threads = true`), so set that option or no event is sent.
+
+#### Exceptions inside `@cronitor.job`
+
+When a function decorated with `@cronitor.job` raises, the `fail` ping is sent first (best effort) and an unhandled exception event with the full stack trace follows, bound to the same monitor and run series.
+
+Auto-capture defaults to `True`. Turn it off globally or per job:
+
+```python
+cronitor.capture_exceptions = False
+
+@cronitor.job('import-orders', capture_exceptions=False)
+def import_orders():
+    ...
+```
+
+An exception is sent once: if your code already passed it to `capture_exception`, or an inner `@cronitor.job` captured it, it is not sent again when it leaves the job.
+
+Exceptions and messages captured while a `@cronitor.job` runs are bound to that monitor and run automatically via a `ContextVar`. Threads started inside a job do not inherit this binding, so pass `monitor=` and `series=` explicitly to captures made from worker threads (`cronitor.capture.current_job()` returns the active binding).
+
+#### Exceptions inside Celery tasks
+
+With `cronitor.celery.initialize(app)`, a monitored task that fails sends an unhandled exception event bound to the task's monitor, with the task id as the run series. Errors a task lists in `throws` are expected and are not sent, and a retry sends nothing until the last attempt fails. Captures you make inside a task are bound to it in the same way. `cronitor.capture_exceptions = False` turns the automatic event off.
+
+#### Managing Error Apps and Error Groups
+
+Use `cronitor.ErrorApp` and `cronitor.ErrorGroup` with your REST API key (`cronitor.api_key`):
+
+```python
+import cronitor
+
+cronitor.api_key = 'apiKey123'
+
+# Create and manage Error Apps
+app = cronitor.ErrorApp.create(name='Billing API')
+print(app.key, app.ingest_key, app.ingest_url)
+
+apps = cronitor.ErrorApp.list(page=1, pageSize=50)
+app.update(name='Payments API')
+app.rotate_key()  # refreshes app.ingest_key; the old key stops working immediately
+app.delete()
+
+# Query and triage Error Groups
+groups = cronitor.ErrorGroup.list(app='app_0123456789abcdef', status='open', env='production')
+group = cronitor.ErrorGroup('err_0123456789abcdef')
+print(group.data.title)
+group.update(status='resolved', env='production')
+
+events = group.events(env='production', limit=25)
+event = group.event(events['data'][0]['event_id'])
+```
+
+`ErrorApp.list` and `ErrorGroup.list` return one page (`page`, `pageSize`, default 50 rows). Pass `auto_paginate=True` to fetch every page. The API returns at most 200 rows in a page, so auto-pagination uses a page size of 200 when `pageSize` is larger.
+
 ## Configuring Monitors
 
 ### YAML Configuration File
@@ -159,7 +262,7 @@ cronitor.timeout = 30
 cronitor.apply_config()
 ```
 
-The `cronitor.yaml` file includes three top level keys `jobs`, `checks`, `heartbeats`. You can configure monitors under each key by defining [monitors](https://cronitor.io/docs/monitor-api#attributes).
+The `cronitor.yaml` file supports four top level keys: `jobs`, `checks`, `heartbeats`, and `errors`. You can configure monitors under each key by defining [monitors](https://cronitor.io/docs/monitor-api#attributes). Monitors under `errors` have `type: 'error'`; their `error` object and `error.*` assertions are described in the [Errors API](https://cronitor.io/docs/errors-api#error-alerting-typeerror-monitors) documentation.
 
 ```yaml
 jobs:
@@ -201,6 +304,18 @@ heartbeats:
             alerts: ['deploys-slack']
             events: true # send alert when the event occurs
 
+errors:
+    billing-errors:
+        error: # which error events this monitor watches
+            apps:
+                - app_0123456789abcdef
+            level: [error, fatal]
+        assertions: # when it alerts
+            - error.new = 0
+            - error.group_count < 25 over 5 minutes
+        notify:
+            - devops-alert-pagerduty
+
 ```
 #### Async Uploads
 If you are working with large YAML files (300+ monitors), you may hit timeouts when trying to sync monitors in a single http request. This workload to be processed asynchronously by adding the key `async: true` to the config file. The request will immediately return a `batch_key`. If a `webhook_url` parameter is included, Cronitor will POST to that URL with the results of the background processing and will include the `batch_key` matching the one returned in the initial response.
@@ -233,6 +348,13 @@ monitors = cronitor.Monitor.put([
         'response.code = 200',
         'response.time < 600ms',
     ]
+  },
+  {
+    'type': 'error',
+    'key': 'new-billing-errors',
+    'error': {'apps': ['app_0123456789abcdef']},
+    'assertions': ['error.new = 0'],
+    'notify': ['devops-alerts-slack']
   }
 ])
 ```
@@ -301,7 +423,16 @@ monitor.delete() # destroy the monitor
 
 ## Package Configuration
 
-The package needs to be configured with your account's `API key`, which is available on the [account settings](https://cronitor.io/settings) page. You can also optionally specify an `api_version` and an `environment`. If not provided, your account default is used. These can also be supplied using the environment variables `CRONITOR_API_KEY`, `CRONITOR_API_VERSION`, `CRONITOR_ENVIRONMENT`.
+The package needs to be configured with your account's `API key` (for pings and the REST API), which is available on the [account settings](https://cronitor.io/settings) page. You can also optionally specify an `api_version` and an `environment`. If not provided, your account default is used. These can also be supplied using the environment variables `CRONITOR_API_KEY`, `CRONITOR_API_VERSION`, `CRONITOR_ENVIRONMENT`.
+
+Additional settings:
+
+- `cronitor.ingest_key` (`CRONITOR_INGEST_KEY`): Error App ingest key used to capture exceptions and messages.
+- `cronitor.release` (`CRONITOR_RELEASE`): Release string attached to captured events.
+- `cronitor.ingest_url` (`CRONITOR_INGEST_URL`): The one host that both telemetry pings and error events are sent to (default `https://cronitor.link`). EU accounts set it to `https://eu.cronitor.link`. A value without a scheme gets `https://`, and a path in the URL is kept. Pings go to `/p/<api_key>/<monitor>` and error envelopes to `/e` under this URL. The REST API (`https://cronitor.io/api`) is not affected.
+- `cronitor.ingest_timeout` (`CRONITOR_INGEST_TIMEOUT`): Seconds allowed for each request to the ingest host, that is every telemetry ping and every error envelope (default `5`). A value that is not a positive number is ignored and 5 seconds is used.
+- `cronitor.timeout` (`CRONITOR_TIMEOUT`): Seconds allowed for calls to the Cronitor REST API (default `10`). It does not apply to pings or error envelopes.
+- `cronitor.capture_exceptions`: Module default for `@cronitor.job` auto-capture (default `True`).
 
 ```python
 import cronitor
@@ -310,6 +441,8 @@ import cronitor
 cronitor.api_key = 'apiKey123'
 cronitor.api_version = '2020-10-01'
 cronitor.environment = 'cluster_1_prod'
+cronitor.ingest_key = '<ingest_key>'
+cronitor.release = '2.4.1'
 ```
 
 ## Command Line Usage

@@ -36,3 +36,11 @@ class CronitorTests(unittest.TestCase):
         cronitor.config = YAML_PATH
         cronitor.apply_config()
         mock.assert_called_once_with(monitors=YAML_DATA, rollback=False, format='yaml')
+
+    def test_apply_config_counts_errors_monitors(self):
+        returned = dict(YAML_DATA, errors={'billing-errors': {'assertions': ['error.new = 0']}})
+        cronitor.config = YAML_PATH
+        with patch('cronitor.Monitor.put', return_value=returned):
+            with self.assertLogs('cronitor', 'INFO') as logs:
+                self.assertTrue(cronitor.apply_config())
+        self.assertIn('6 monitors synced.', '\n'.join(logs.output))
