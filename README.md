@@ -131,7 +131,7 @@ monitor.ping(
 
 ## Error Tracking
 
-Cronitor captures exceptions and messages natively with no extra dependency and sends them from a background thread, so your application is never slowed down or interrupted by the network: requests time out after `cronitor.ingest_timeout` seconds (default 5), failures are logged as warnings, and nothing is ever raised to your code.
+Cronitor captures exceptions and messages natively with no extra dependency and sends them from a background thread, so your application is never slowed down or interrupted by the network: requests time out after `cronitor.ingest_timeout` seconds (default 5), and nothing is ever raised to your code. A send that fails is logged as a warning once; later failures are not logged until a send succeeds.
 
 Configure `cronitor.ingest_key` (or the `CRONITOR_INGEST_KEY` environment variable) using the ingest key from an Error App created in the Cronitor dashboard or via `cronitor.ErrorApp.create(...)`. `cronitor.ingest_url` is optional and defaults to `https://cronitor.link`. Envelopes are posted to `/e`:
 

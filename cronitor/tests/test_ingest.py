@@ -339,6 +339,28 @@ class TransportTests(unittest.TestCase):
         self.transport.flush(2.0)
         self.assertEqual(len(self.send.calls), 2)
 
+    def test_failed_sends_are_logged_once_until_a_send_succeeds(self):
+        def send_events(count):
+            for _ in range(count):
+                self.transport.submit_event(_event())
+            self.assertTrue(self.transport.flush(2.0))
+
+        with self.assertLogs('cronitor.ingest', 'WARNING') as logs:
+            self.send.raises = ConnectionError('network down')
+            send_events(2)
+            self.send.raises = None
+            self.send.responses = [FakeResponse(503)]
+            send_events(1)
+            self.assertEqual(len(logs.output), 1, logs.output)
+            self.assertIn('network down', logs.output[0])
+
+            send_events(1)
+            self.send.responses = [FakeResponse(503), FakeResponse(503)]
+            send_events(2)
+        self.assertEqual(len(logs.output), 2, logs.output)
+        self.assertIn('503', logs.output[1])
+        self.assertEqual(len(self.send.calls), 6)
+
     def test_error_status_is_logged(self):
         self.send.responses = [FakeResponse(500)]
         with self.assertLogs('cronitor.ingest', 'WARNING') as logs:

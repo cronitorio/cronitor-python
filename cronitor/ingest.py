@@ -304,6 +304,7 @@ class Transport(object):
         self._reported_missing_key = False
         self._reported_invalid_key = False
         self._reported_rejected_key = False
+        self._reported_send_failure = False
         self.dropped = 0
 
     # caller side
@@ -408,7 +409,7 @@ class Transport(object):
         try:
             response = self._send(url, gzip.compress(body, 6), request_headers(ingest_key), ingest_timeout())
         except Exception as e:
-            logger.warning('Cronitor could not send an envelope to %s: %s', url, e)
+            self._report_send_failure('Cronitor could not send an envelope to %s: %s.', url, e)
             return
         status = getattr(response, 'status_code', None)
         if not isinstance(status, int):
@@ -423,7 +424,15 @@ class Transport(object):
                 self._reported_rejected_key = True
                 logger.error('Cronitor rejected the ingest key (HTTP %s). Check cronitor.ingest_key.', status)
         elif status >= 400:
-            logger.warning('Cronitor rejected an envelope with HTTP %s.', status)
+            self._report_send_failure('Cronitor rejected an envelope with HTTP %s.', status)
+        else:
+            self._reported_send_failure = False
+
+    def _report_send_failure(self, message, *args):
+        """Log a failed send, unless one was logged since the last send that succeeded."""
+        if not self._reported_send_failure:
+            self._reported_send_failure = True
+            logger.warning(message + ' Further failures are not logged until a send succeeds.', *args)
 
     def _http_send(self, url, data, headers, timeout):
         if self._session is None:
