@@ -204,3 +204,26 @@ class ErrorGroupTests(unittest.TestCase):
         event = group.event('e1')
         self.assertEqual(event, event_payload)
         self.assertEqual(mock_get.call_args[0][0], 'https://cronitor.io/api/errors/%s/events/e1' % GROUP_DATA['key'])
+
+
+class AutoPaginateTests(unittest.TestCase):
+
+    def setUp(self):
+        self._saved_key = cronitor.api_key
+        cronitor.api_key = FAKE_API_KEY
+
+    def tearDown(self):
+        cronitor.api_key = self._saved_key
+
+    def test_page_size_above_the_api_maximum_still_returns_every_row(self):
+        rows = [{'key': 'row_%d' % n} for n in range(450)]
+
+        for resource, list_key in ((cronitor.ErrorApp, 'error_apps'), (cronitor.ErrorGroup, 'errors')):
+            def get(url, params=None, list_key=list_key, **kwargs):
+                size = min(params['pageSize'], 200)
+                start = (params['page'] - 1) * size
+                return _mock_response(200, {list_key: rows[start:start + size]})
+
+            with patch.object(resource._req, 'get', side_effect=get):
+                found = resource.list(pageSize=500, auto_paginate=True)
+            self.assertEqual([item.key for item in found], [row['key'] for row in rows], resource.__name__)

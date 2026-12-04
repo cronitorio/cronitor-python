@@ -4,6 +4,8 @@ import cronitor
 from .monitor import Struct, retry_session
 
 API_BASE_URL = 'https://cronitor.io'
+# the API returns at most this many rows in a page, whatever pageSize asks for
+MAX_PAGE_SIZE = 200
 
 
 def _require_api_key(api_key):
@@ -74,6 +76,8 @@ class ErrorApp(object):
 
     @classmethod
     def list(cls, page=1, pageSize=50, auto_paginate=False, api_key=None):
+        if auto_paginate:
+            pageSize = min(pageSize, MAX_PAGE_SIZE)
         apps = []
         current_page = page
         while True:
@@ -202,6 +206,8 @@ class ErrorGroup(object):
             if value is not None:
                 filters[name] = value
 
+        if auto_paginate:
+            pageSize = min(pageSize, MAX_PAGE_SIZE)
         groups = []
         current_page = page
         while True:

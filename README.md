@@ -229,6 +229,8 @@ events = group.events(env='production', limit=25)
 event = group.event(events['data'][0]['event_id'])
 ```
 
+`ErrorApp.list` and `ErrorGroup.list` return one page (`page`, `pageSize`, default 50 rows). Pass `auto_paginate=True` to fetch every page. The API returns at most 200 rows in a page, so auto-pagination uses a page size of 200 when `pageSize` is larger.
+
 ## Configuring Monitors
 
 ### YAML Configuration File
