@@ -28,7 +28,7 @@ SDK_NAME = 'cronitor-python'
 SDK_VERSION = __version__
 
 MAX_QUEUE_SIZE = 1000
-SEND_TIMEOUT = 5
+DEFAULT_INGEST_TIMEOUT = 5
 SEND_RETRIES = 1
 MAX_RETRY_AFTER = 60.0
 ATEXIT_FLUSH_TIMEOUT = 2.0
@@ -54,6 +54,17 @@ if hasattr(os, 'register_at_fork'):
 def base_url():
     """The scheme and host that telemetry pings are sent to, without a trailing slash."""
     return (cronitor.ingest_url or DEFAULT_INGEST_URL).rstrip('/')
+
+
+def timeout_seconds(value):
+    """``value`` in seconds when it is a positive number, else the default."""
+    seconds = _seconds(value)
+    return seconds if seconds is not None and seconds > 0 else DEFAULT_INGEST_TIMEOUT
+
+
+def ingest_timeout():
+    """Seconds allowed for one request to the ingest host, a ping or an envelope."""
+    return timeout_seconds(cronitor.ingest_timeout)
 
 
 def credentials_from_key(key, ingest_url=None):
@@ -395,7 +406,7 @@ class Transport(object):
                 logger.warning('Cronitor is rate limited for %.0f more seconds; dropping envelopes until then.', left)
             return
         try:
-            response = self._send(url, gzip.compress(body, 6), request_headers(ingest_key), SEND_TIMEOUT)
+            response = self._send(url, gzip.compress(body, 6), request_headers(ingest_key), ingest_timeout())
         except Exception as e:
             logger.warning('Cronitor could not send an envelope to %s: %s', url, e)
             return

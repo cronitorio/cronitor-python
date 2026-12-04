@@ -202,6 +202,47 @@ class UrlTests(unittest.TestCase):
         ])
 
 
+class IngestTimeoutTests(unittest.TestCase):
+
+    def setUp(self):
+        self._saved = (cronitor.api_key, cronitor.ingest_key, cronitor.ingest_timeout)
+        cronitor.api_key = FAKE_API_KEY
+        cronitor.ingest_key = FAKE_INGEST_KEY
+
+    def tearDown(self):
+        cronitor.api_key, cronitor.ingest_key, cronitor.ingest_timeout = self._saved
+
+    def sent_timeouts(self):
+        """The timeouts given to one ping request and to one envelope post."""
+        send = RecordingSend()
+        transport = ingest.Transport(send=send)
+        with patch('cronitor.Monitor._req.get') as get:
+            cronitor.Monitor('my-job').ping(state='run')
+        transport.submit_event(_event())
+        self.assertTrue(transport.flush(2.0))
+        return get.call_args.kwargs['timeout'], send.calls[0].timeout
+
+    def test_pings_and_envelopes_use_ingest_timeout(self):
+        self.assertEqual(self.sent_timeouts(), (5, 5))
+        cronitor.ingest_timeout = 2.5
+        self.assertEqual(self.sent_timeouts(), (2.5, 2.5))
+
+    def test_a_value_that_is_not_a_positive_number_falls_back_to_five_seconds(self):
+        for bad in (None, '', 'soon', 0, -1, 'nan', 'inf', [3]):
+            cronitor.ingest_timeout = bad
+            self.assertEqual(self.sent_timeouts(), (5, 5), bad)
+
+    def test_env_var_sets_ingest_timeout(self):
+        script = 'import cronitor\nprint(cronitor.ingest_timeout)\n'
+        for value, expected in (('2.5', '2.5'), ('soon', '5')):
+            env = dict(os.environ, CRONITOR_INGEST_TIMEOUT=value)
+            env.pop('CRONITOR_CONFIG', None)
+            out = subprocess.run([sys.executable, '-c', script], cwd=REPO_ROOT, env=env,
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30)
+            self.assertEqual(out.returncode, 0, out.stderr)
+            self.assertEqual(out.stdout.decode().strip(), expected)
+
+
 class TransportTests(unittest.TestCase):
 
     def setUp(self):

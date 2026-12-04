@@ -29,6 +29,7 @@ if timeout is not None:
 
 ingest_key = os.getenv('CRONITOR_INGEST_KEY', None)
 ingest_url = os.getenv('CRONITOR_INGEST_URL') or ingest.DEFAULT_INGEST_URL
+ingest_timeout = ingest.timeout_seconds(os.getenv('CRONITOR_INGEST_TIMEOUT'))
 release = os.getenv('CRONITOR_RELEASE', None)
 capture_exceptions = True
 

@@ -131,7 +131,7 @@ monitor.ping(
 
 ## Error Tracking
 
-Cronitor captures exceptions and messages natively with no extra dependency and sends them from a background thread, so your application is never slowed down or interrupted by the network: requests time out after 5 seconds, failures are logged as warnings, and nothing is ever raised to your code.
+Cronitor captures exceptions and messages natively with no extra dependency and sends them from a background thread, so your application is never slowed down or interrupted by the network: requests time out after `cronitor.ingest_timeout` seconds (default 5), failures are logged as warnings, and nothing is ever raised to your code.
 
 Configure `cronitor.ingest_key` (or the `CRONITOR_INGEST_KEY` environment variable) using the ingest key from an Error App created in the Cronitor dashboard or via `cronitor.ErrorApp.create(...)`. `cronitor.ingest_url` is optional and defaults to `https://cronitor.link`. Envelopes are posted to `/e`:
 
@@ -428,6 +428,8 @@ Additional settings:
 - `cronitor.ingest_key` (`CRONITOR_INGEST_KEY`): Error App ingest key used to capture exceptions and messages.
 - `cronitor.release` (`CRONITOR_RELEASE`): Release string attached to captured events.
 - `cronitor.ingest_url` (`CRONITOR_INGEST_URL`): Host for telemetry pings and error envelopes (default `https://cronitor.link`), e.g. `http://localhost:9100` in development. Envelopes are posted to `/e` on this host.
+- `cronitor.ingest_timeout` (`CRONITOR_INGEST_TIMEOUT`): Seconds allowed for each request to the ingest host, that is every telemetry ping and every error envelope (default `5`). A value that is not a positive number is ignored and 5 seconds is used.
+- `cronitor.timeout` (`CRONITOR_TIMEOUT`): Seconds allowed for calls to the Cronitor REST API (default `10`). It does not apply to pings or error envelopes.
 - `cronitor.capture_exceptions`: Module default for `@cronitor.job` auto-capture (default `True`).
 
 ```python

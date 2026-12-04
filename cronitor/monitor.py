@@ -8,7 +8,7 @@ from yaml.loader import SafeLoader
 
 
 import cronitor
-from .ingest import base_url
+from .ingest import base_url, ingest_timeout
 from urllib3.util.retry import Retry
 from requests.adapters import HTTPAdapter
 
@@ -164,7 +164,7 @@ class Monitor(object):
             logger.error('No API key detected. Set cronitor.api_key or initialize Monitor with kwarg api_key.')
             return
 
-        return self._req.get(url=self._ping_api_url(), params=self._clean_params(params), timeout=5, headers=self._headers)
+        return self._req.get(url=self._ping_api_url(), params=self._clean_params(params), timeout=ingest_timeout(), headers=self._headers)
 
     def ok(self):
         self.ping(state=cronitor.State.OK)
