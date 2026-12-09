@@ -322,11 +322,20 @@ def _type_module(exc_type):
 
 def _frames(tb):
     """Frames oldest first, the crash site last. Very deep stacks keep both ends."""
-    entries = [(frame, lineno) for frame, lineno in traceback.walk_tb(tb) if not _is_job_wrapper(frame)]
+    entries = [(frame, lineno) for frame, lineno in traceback.walk_tb(tb)
+               if not _is_job_wrapper(frame) and frame.f_code not in _hidden_code]
     if len(entries) > MAX_FRAMES:
         half = MAX_FRAMES // 2
         entries = entries[:half] + entries[-half:]
     return [_frame(frame, lineno) for frame, lineno in entries]
+
+
+_hidden_code = set()
+
+
+def hide_frames(*functions):
+    """Leave the frames of these wrapper functions out of captured stack traces."""
+    _hidden_code.update(function.__code__ for function in functions)
 
 
 def _is_job_wrapper(frame):

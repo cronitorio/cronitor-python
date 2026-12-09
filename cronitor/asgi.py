@@ -1,0 +1,98 @@
+"""ASGI middleware: each HTTP or websocket connection gets its own scope, and an
+exception that escapes the application is sent as unhandled."""
+import json
+from urllib.parse import parse_qsl
+
+from . import capture, scope, web
+
+MAX_BODY_BYTES = 10 * 1024
+_PARSED_TYPES = ('application/json', 'application/x-www-form-urlencoded')
+
+
+class CronitorASGIMiddleware(object):
+    def __init__(self, app, mechanism='asgi', transaction=None):
+        self.app = app
+        self.mechanism = mechanism
+        self.transaction = transaction
+
+    async def __call__(self, asgi_scope, receive, send):
+        if asgi_scope.get('type') not in ('http', 'websocket'):
+            return await self.app(asgi_scope, receive, send)
+        body = _BodyRecorder(receive, asgi_scope)
+        with scope.isolated() as request_scope:
+            request_scope.processors.append(lambda event: add_request(event, asgi_scope, self.transaction, body))
+            try:
+                return await self.app(asgi_scope, body.receive, send)
+            except Exception as e:
+                capture._capture_exception(e, mechanism=self.mechanism, handled=False)
+                raise
+
+
+class _BodyRecorder(object):
+    """Keeps a copy of the first ``MAX_BODY_BYTES`` of a JSON or form body as the app reads it."""
+
+    def __init__(self, receive, asgi_scope):
+        self._receive = receive
+        self._chunks = []
+        self._size = 0
+        content_type = dict(_headers(asgi_scope)).get('content-type', '')
+        self._content_type = next((kind for kind in _PARSED_TYPES if content_type.startswith(kind)), None)
+
+    async def receive(self):
+        message = await self._receive()
+        if self._content_type and message.get('type') == 'http.request' and self._size <= MAX_BODY_BYTES:
+            chunk = message.get('body') or b''
+            self._chunks.append(chunk)
+            self._size += len(chunk)
+        return message
+
+    def data(self):
+        if not self._chunks or self._size > MAX_BODY_BYTES:
+            return None
+        raw = b''.join(self._chunks).decode('utf-8', 'replace')
+        try:
+            parsed = json.loads(raw) if self._content_type == 'application/json' else dict(parse_qsl(raw))
+        except ValueError:
+            return None
+        return web.scrubbed(parsed) if isinstance(parsed, dict) else parsed
+
+
+capture.hide_frames(CronitorASGIMiddleware.__call__)
+
+
+def _headers(asgi_scope):
+    for name, value in asgi_scope.get('headers') or ():
+        yield name.decode('latin-1').lower(), value.decode('latin-1')
+
+
+def request_url(asgi_scope, headers):
+    scheme = asgi_scope.get('scheme') or ('ws' if asgi_scope.get('type') == 'websocket' else 'http')
+    host = headers.get('host')
+    if not host:
+        server = asgi_scope.get('server') or ('', None)
+        host = server[0] if server[1] in (None, 80, 443) else '%s:%s' % server
+    return '%s://%s%s%s' % (scheme, host, asgi_scope.get('root_path', ''), asgi_scope.get('path', ''))
+
+
+def add_request(event, asgi_scope, transaction=None, body=None):
+    try:
+        name = transaction(asgi_scope) if transaction else None
+        if name:
+            event.setdefault('transaction', name)
+        raw = dict(_headers(asgi_scope))
+        client = asgi_scope.get('client') or (None, None)
+        query = asgi_scope.get('query_string') or b''
+        event.setdefault('request', web.request(
+            request_url(asgi_scope, raw), asgi_scope.get('method', 'GET' if asgi_scope.get('type') == 'http' else None),
+            query.decode('latin-1') if isinstance(query, bytes) else query, raw.items(), raw.get('cookie'), client[0]))
+        data = body.data() if body is not None else None
+        if data is not None and isinstance(event.get('request'), dict):
+            event['request']['data'] = data
+        user = asgi_scope.get('user')
+        identity = {}
+        if user is not None and getattr(user, 'is_authenticated', False):
+            identity = {'username': str(getattr(user, 'display_name', '') or getattr(user, 'username', ''))}
+            identity = {k: v for k, v in identity.items() if v}
+        web.set_user(event, identity, raw.get('x-forwarded-for'), client[0])
+    except Exception:
+        pass

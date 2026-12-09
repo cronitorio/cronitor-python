@@ -23,6 +23,12 @@ def install(django=None):
     if django or (django is None and _importable('django')):
         from . import django as django_integration
         _install_once('django', django_integration.install)
+    if _importable('flask'):
+        from . import flask as flask_integration
+        _install_once('flask', flask_integration.install)
+    if _importable('starlette'):
+        from . import starlette as starlette_integration
+        _install_once('starlette', starlette_integration.install)
 
 
 def _install_once(name, installer):

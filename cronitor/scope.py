@@ -89,14 +89,33 @@ def _never_raises(func):
     return wrapper
 
 
+def fresh():
+    """A copy of the current scope with no breadcrumbs yet, for one request or task."""
+    return _fresh_copy(current())
+
+
 @contextlib.contextmanager
-def isolated():
-    """Run the block with its own copy of the current scope and no breadcrumbs yet."""
-    token = _current.set(_fresh_copy(current()))
+def use(request_scope):
+    """Run the block with ``request_scope`` as the current scope."""
+    token = _current.set(request_scope)
     try:
-        yield current()
+        yield request_scope
     finally:
         _current.reset(token)
+
+
+def isolated():
+    """Run the block with its own copy of the current scope and no breadcrumbs yet."""
+    return use(fresh())
+
+
+def enter(request_scope):
+    """Make ``request_scope`` current until ``leave(token)``, for work spread over callbacks."""
+    return _current.set(request_scope)
+
+
+def leave(token):
+    _current.reset(token)
 
 
 @_never_raises

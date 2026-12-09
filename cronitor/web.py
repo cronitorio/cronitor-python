@@ -1,0 +1,67 @@
+"""Request data shared by the web integrations, with the PII rules applied."""
+from http.cookies import SimpleCookie
+
+import cronitor
+from . import capture
+
+ALWAYS_FILTERED_HEADERS = frozenset(('authorization', 'proxy-authorization', 'cookie', 'set-cookie', 'x-api-key'))
+IP_HEADERS = frozenset(('x-forwarded-for', 'x-real-ip', 'forwarded', 'cf-connecting-ip', 'true-client-ip', 'x-client-ip',
+                        'x-cluster-client-ip'))
+MAX_BODY_FIELDS = 100
+
+
+def headers(pairs):
+    """``pairs`` of (name, value) as a dict, sensitive values replaced."""
+    pii = cronitor.send_default_pii
+    result = {}
+    for name, value in pairs:
+        lower = name.lower()
+        if lower in ALWAYS_FILTERED_HEADERS or capture.is_sensitive(lower) or (not pii and lower in IP_HEADERS):
+            result[name] = capture.FILTERED
+        else:
+            result[name] = value
+    return result
+
+
+def scrubbed(values):
+    return {key: capture.FILTERED if capture.is_sensitive(key) else value
+            for key, value in list(values.items())[:MAX_BODY_FIELDS]}
+
+
+def cookies(header):
+    jar = SimpleCookie()
+    try:
+        jar.load(header or '')
+    except Exception:
+        return {}
+    return scrubbed({name: morsel.value for name, morsel in jar.items()})
+
+
+def client_ip(forwarded_for, remote_addr):
+    if forwarded_for:
+        return forwarded_for.split(',')[0].strip()
+    return remote_addr or None
+
+
+def request(url, method, query_string, header_pairs, cookie_header=None, remote_addr=None, env=None):
+    """The event ``request`` dict. Cookies and the client address only with ``send_default_pii``."""
+    data = {'url': url, 'method': method, 'query_string': query_string, 'headers': headers(header_pairs),
+            'env': dict(env or {})}
+    if cronitor.send_default_pii:
+        if remote_addr:
+            data['env']['REMOTE_ADDR'] = remote_addr
+        if cookie_header:
+            data['cookies'] = cookies(cookie_header)
+    return data
+
+
+def set_user(event, user, forwarded_for=None, remote_addr=None):
+    """Add ``user`` (a dict, possibly empty) and the client IP, only with ``send_default_pii``."""
+    if not cronitor.send_default_pii or 'user' in event:
+        return
+    user = dict(user or {})
+    ip = client_ip(forwarded_for, remote_addr)
+    if ip:
+        user['ip_address'] = ip
+    if user:
+        event['user'] = user

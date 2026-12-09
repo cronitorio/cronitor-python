@@ -55,6 +55,7 @@ class CeleryCaptureTests(CaptureTestCase):
             raise ValueError('task exploded')
         except ValueError as e:
             self._fail_task(e)
+        self.celery.unbind_after_task(sender=self.task)
 
         event = self.only_event()
         self.assertEqual(event['tags'], {'cronitor.monitor': 'tasks.import_orders', 'cronitor.series': 'task-id-1'})
@@ -67,12 +68,17 @@ class CeleryCaptureTests(CaptureTestCase):
         self._fail_task(ValueError('capture is off'))
         self.assertEqual(self.flushed_events(), [])
 
-    def test_captures_inside_a_task_bind_to_it_until_it_ends(self):
+    def test_captures_inside_a_task_bind_to_it_and_its_own_scope_until_it_ends(self):
         self.celery.ping_monitor_before_task(sender=self.task)
+        cronitor.add_breadcrumb(message='inside the task')
         cronitor.capture_message('inside the task')
         self.celery.unbind_after_task(sender=self.task)
         cronitor.capture_message('after the task')
 
         inside, after = self.flushed_events()
         self.assertEqual(inside['tags'], {'cronitor.monitor': 'tasks.import_orders', 'cronitor.series': 'task-id-1'})
+        self.assertEqual(inside['transaction'], 'tasks.import_orders')
+        self.assertIn('inside the task', [crumb.get('message') for crumb in inside['breadcrumbs']['values']])
         self.assertEqual(after['tags'], {})
+        self.assertNotIn('transaction', after)
+        self.assertNotIn('inside the task', [crumb.get('message') for crumb in after.get('breadcrumbs', {}).get('values', [])])

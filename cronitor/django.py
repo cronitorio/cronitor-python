@@ -7,12 +7,8 @@ transaction. SQL queries become breadcrumbs.
 import re
 
 import cronitor
-from . import capture, integrations, scope
+from . import capture, integrations, scope, web
 
-ALWAYS_FILTERED_HEADERS = frozenset(('authorization', 'proxy-authorization', 'cookie', 'set-cookie', 'x-api-key'))
-IP_HEADERS = frozenset(('x-forwarded-for', 'x-real-ip', 'forwarded', 'cf-connecting-ip', 'true-client-ip', 'x-client-ip',
-                        'x-cluster-client-ip'))
-MAX_BODY_FIELDS = 100
 _ROUTE_PARAM = re.compile(r'<(?:[^>:]+:)?([^>]+)>')
 _REGEX_GROUP = re.compile(r'\(\?P<(\w+)>[^)]*\)')
 IGNORED_LOGGERS = ('django.server', 'django.security.DisallowedHost')
@@ -78,12 +74,8 @@ def _processor(request):
         except Exception:
             pass
         if cronitor.send_default_pii and 'user' not in event:
-            try:
-                user = user_data(request)
-                if user:
-                    event['user'] = user
-            except Exception:
-                pass
+            web.set_user(event, user_data(request), request.META.get('HTTP_X_FORWARDED_FOR'),
+                         request.META.get('REMOTE_ADDR'))
     return process
 
 
@@ -100,29 +92,13 @@ def transaction(request):
 
 
 def request_data(request):
-    pii = cronitor.send_default_pii
     meta = request.META
-    headers = {}
-    for name, value in request.headers.items():
-        lower = name.lower()
-        if lower in ALWAYS_FILTERED_HEADERS or capture.is_sensitive(lower) or (not pii and lower in IP_HEADERS):
-            headers[name] = capture.FILTERED
-        else:
-            headers[name] = value
-    data = {
-        'url': '%s://%s%s' % (request.scheme, _host(request), request.path),
-        'method': request.method,
-        'query_string': meta.get('QUERY_STRING', ''),
-        'headers': headers,
-        'env': {key: meta[key] for key in ('SERVER_NAME', 'SERVER_PORT') if key in meta},
-    }
-    if pii:
-        if 'REMOTE_ADDR' in meta:
-            data['env']['REMOTE_ADDR'] = meta['REMOTE_ADDR']
-        data['cookies'] = _scrubbed(request.COOKIES)
-    body = _body(request)
-    if body is not None:
-        data['data'] = body
+    data = web.request('%s://%s%s' % (request.scheme, _host(request), request.path), request.method,
+                       meta.get('QUERY_STRING', ''), request.headers.items(), meta.get('HTTP_COOKIE'),
+                       meta.get('REMOTE_ADDR'), {key: meta[key] for key in ('SERVER_NAME', 'SERVER_PORT') if key in meta})
+    post = request.__dict__.get('_post')
+    if post:
+        data['data'] = web.scrubbed({key: post.get(key) for key in post.keys()})
     return data
 
 
@@ -131,17 +107,6 @@ def _host(request):
         return request.get_host()
     except Exception:
         return request.META.get('SERVER_NAME', '')
-
-
-def _body(request):
-    post = request.__dict__.get('_post')
-    if not post:
-        return None
-    return _scrubbed({key: post.get(key) for key in list(post.keys())[:MAX_BODY_FIELDS]})
-
-
-def _scrubbed(values):
-    return {key: capture.FILTERED if capture.is_sensitive(key) else value for key, value in values.items()}
 
 
 def user_data(request):
@@ -156,8 +121,4 @@ def user_data(request):
                     result[field] = str(value)
     except Exception:
         pass
-    forwarded = request.META.get('HTTP_X_FORWARDED_FOR')
-    ip = forwarded.split(',')[0].strip() if forwarded else request.META.get('REMOTE_ADDR')
-    if ip:
-        result['ip_address'] = ip
     return result

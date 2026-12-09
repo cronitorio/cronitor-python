@@ -10,6 +10,8 @@ from cronitor import integrations
 from cronitor.tests.test_capture import CaptureTestCase
 
 HAS_DJANGO = importlib.util.find_spec('django') is not None
+HAS_FLASK = importlib.util.find_spec('flask') is not None
+HAS_FASTAPI = importlib.util.find_spec('fastapi') is not None and importlib.util.find_spec('httpx') is not None
 
 
 class UncaughtExceptionTests(CaptureTestCase):
@@ -110,6 +112,108 @@ class DjangoTests(CaptureTestCase):
         self.assertNotIn('REMOTE_ADDR', request['env'])
         self.assertNotIn('user', event)
         self.assertEqual(event['breadcrumbs']['values'][-1]['category'], 'query')
+
+
+class WSGITests(CaptureTestCase):
+
+    def test_error_while_streaming_the_body_is_unhandled_with_the_request_scope(self):
+        from cronitor.wsgi import CronitorWSGIMiddleware
+
+        def app(environ, start_response):
+            start_response('200 OK', [('Content-Type', 'text/plain')])
+            cronitor.set_tag('order', '123')
+
+            def body():
+                yield b'first'
+                cronitor.add_breadcrumb(message='streamed first chunk')
+                raise ValueError('stream broke')
+            return body()
+
+        environ = {'REQUEST_METHOD': 'GET', 'PATH_INFO': '/export', 'QUERY_STRING': 'q=1', 'SERVER_NAME': 'localhost',
+                   'SERVER_PORT': '8000', 'HTTP_HOST': 'shop.test', 'HTTP_AUTHORIZATION': 'Bearer secret',
+                   'REMOTE_ADDR': '203.0.113.9', 'wsgi.url_scheme': 'https'}
+        response = CronitorWSGIMiddleware(app)(environ, lambda status, headers: None)
+        with self.assertRaises(ValueError):
+            list(response)
+        cronitor.capture_message('after the request')
+
+        event, after = self.flushed_events()
+        self.assertEqual(event['exception']['values'][-1]['mechanism'], {'type': 'wsgi', 'handled': False})
+        self.assertEqual(event['tags'], {'order': '123'})
+        self.assertEqual(event['breadcrumbs']['values'][-1]['message'], 'streamed first chunk')
+        self.assertEqual(event['request']['url'], 'https://shop.test/export')
+        self.assertEqual(event['exception']['values'][-1]['stacktrace']['frames'][0]['function'], 'body')
+        self.assertEqual(event['request']['headers']['Authorization'], '[Filtered]')
+        self.assertNotIn('REMOTE_ADDR', event['request']['env'])
+        self.assertEqual(after['tags'], {})
+        self.assertNotIn('request', after)
+
+
+@unittest.skipUnless(HAS_FLASK, 'flask is not installed')
+class FlaskTests(CaptureTestCase):
+
+    def test_view_exception_is_one_unhandled_event_with_endpoint_and_parsed_form(self):
+        import flask
+        from cronitor import flask as flask_integration
+
+        app = flask.Flask('shop')
+
+        @app.post('/orders/<int:order_id>/checkout')
+        def checkout(order_id):
+            flask.request.form.get('amount')
+            raise ValueError('declined')
+
+        with patch.object(flask.Flask, '__call__', flask.Flask.__call__):
+            flask_integration.install()
+            try:
+                app.test_client().post('/orders/123/checkout', data={'amount': '5', 'password': 'pw'},
+                                       headers={'Authorization': 'Bearer secret', 'X-Forwarded-For': '203.0.113.9'})
+            finally:
+                flask.request_started.disconnect(flask_integration._on_request_started)
+                flask.got_request_exception.disconnect(flask_integration._on_exception)
+        event = self.only_event()
+        self.assertEqual(event['exception']['values'][-1]['mechanism'], {'type': 'flask', 'handled': False})
+        self.assertEqual(event['transaction'], 'checkout')
+        self.assertEqual(event['request']['method'], 'POST')
+        self.assertEqual(event['request']['data'], {'amount': '5', 'password': '[Filtered]'})
+        for header in ('Authorization', 'X-Forwarded-For'):
+            self.assertEqual(event['request']['headers'][header], '[Filtered]')
+        self.assertNotIn('user', event)
+
+
+@unittest.skipUnless(HAS_FASTAPI, 'fastapi or httpx is not installed')
+class FastAPITests(CaptureTestCase):
+
+    def test_route_exception_is_unhandled_with_route_path_as_transaction(self):
+        import fastapi
+        from fastapi.testclient import TestClient
+        from starlette.applications import Starlette
+        from cronitor import starlette as starlette_integration
+
+        app = fastapi.FastAPI()
+
+        @app.post('/orders/{order_id}')
+        async def order(order_id: int, request: fastapi.Request):
+            await request.json()
+            cronitor.set_tag('order', str(order_id))
+            raise ValueError('declined')
+
+        with patch.object(Starlette, '__call__', Starlette.__call__):
+            starlette_integration.install()
+            TestClient(app, raise_server_exceptions=False).post(
+                '/orders/123?coupon=FALL', json={'amount': 5, 'password': 'pw'},
+                headers={'Cookie': 'sessionid=abc', 'X-Forwarded-For': '203.0.113.9'})
+        event = self.only_event()
+        self.assertEqual(event['exception']['values'][-1]['mechanism'], {'type': 'starlette', 'handled': False})
+        self.assertEqual(event['transaction'], '/orders/{order_id}')
+        self.assertEqual(event['tags'], {'order': '123'})
+        self.assertEqual((event['request']['url'], event['request']['query_string']),
+                         ('http://testserver/orders/123', 'coupon=FALL'))
+        self.assertEqual(event['request']['data'], {'amount': 5, 'password': '[Filtered]'})
+        for header in ('cookie', 'x-forwarded-for'):
+            self.assertEqual(event['request']['headers'][header], '[Filtered]')
+        self.assertNotIn('user', event)
+        self.assertEqual(event['exception']['values'][-1]['stacktrace']['frames'][0]['module'], 'starlette.applications')
 
 
 def checkout(request, order_id):
