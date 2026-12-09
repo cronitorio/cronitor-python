@@ -22,9 +22,13 @@ def install():
     get_response = BaseHandler.get_response
 
     def patched_get_response(self, request):
-        with scope.isolated() as request_scope:
-            request_scope.processors.append(_processor(request))
-            return get_response(self, request)
+        request_scope = scope.fresh()
+        request_scope.processors.append(_processor(request))
+        with scope.use(request_scope):
+            response = get_response(self, request)
+        if getattr(response, 'streaming', False) and not getattr(response, 'is_async', False):
+            response.streaming_content = _scoped_stream(response.streaming_content, request_scope)
+        return response
     BaseHandler.get_response = patched_get_response
 
     get_response_async = getattr(BaseHandler, 'get_response_async', None)
@@ -48,6 +52,23 @@ def install():
         _query_breadcrumb(sql)
         return executemany(self, sql, param_list)
     CursorWrapper.execute, CursorWrapper.executemany = patched_execute, patched_executemany
+
+
+def _scoped_stream(content, request_scope):
+    iterator = iter(content)
+    while True:
+        with scope.use(request_scope):
+            try:
+                chunk = next(iterator)
+            except StopIteration:
+                return
+            except Exception as e:
+                capture._capture_exception(e, mechanism='django', handled=False)
+                raise
+        yield chunk
+
+
+capture.hide_frames(_scoped_stream)
 
 
 def _on_request_exception(sender, request=None, **kwargs):
