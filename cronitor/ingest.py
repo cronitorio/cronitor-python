@@ -176,7 +176,7 @@ def serialize_envelope(headers, items):
 def event_bytes(event):
     """The event as JSON bytes, trimmed to at most MAX_EVENT_BYTES when possible.
 
-    An oversized event loses, until it fits: every frame's source context, then
+    An oversized event loses, until it fits: every frame's local variables, then its source context, then
     ``extra``, then all but the last 20 frames of each exception.
     ``extra['_trimmed']`` says what was dropped. The caller's dict is not changed.
     """
@@ -218,6 +218,16 @@ def _own_frames(event):
     return frame_lists
 
 
+def _drop_vars(event):
+    dropped = False
+    for frames in _own_frames(event):
+        for frame in frames:
+            if 'vars' in frame:
+                del frame['vars']
+                dropped = True
+    return dropped
+
+
 def _drop_source_context(event):
     dropped = False
     for frames in _own_frames(event):
@@ -247,6 +257,7 @@ def _keep_last_frames(event):
 
 
 _EVENT_TRIMS = (
+    ('local variables dropped', _drop_vars),
     ('source context dropped', _drop_source_context),
     ('extra dropped', _drop_extra),
     ('frames cut to the last %d per exception' % TRIMMED_FRAMES, _keep_last_frames),

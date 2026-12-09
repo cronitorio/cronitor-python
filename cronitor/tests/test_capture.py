@@ -38,13 +38,14 @@ class CaptureTestCase(unittest.TestCase):
     def setUp(self):
         self._saved = {name: getattr(cronitor, name) for name in
                        ('api_key', 'ingest_key', 'ingest_url', 'environment', 'release',
-                        'capture_exceptions')}
+                        'capture_exceptions', 'include_local_variables')}
         cronitor.api_key = 'rest-api-key'
         cronitor.ingest_key = FAKE_INGEST_KEY
         cronitor.ingest_url = ingest.DEFAULT_INGEST_URL
         cronitor.environment = None
         cronitor.release = None
         cronitor.capture_exceptions = True
+        cronitor.include_local_variables = True
         self.send = RecordingSend()
         self._previous_transport = ingest.set_transport(ingest.Transport(send=self.send))
 
@@ -108,7 +109,7 @@ class CaptureExceptionTests(CaptureTestCase):
 
         here = os.path.abspath(__file__)
         for frame in cause_frames + frames:
-            self.assertEqual(set(frame), FRAME_KEYS)
+            self.assertEqual(set(frame), FRAME_KEYS | {'vars'})
             self.assertEqual(frame['abs_path'], here)
             self.assertEqual(frame['filename'], os.path.join('cronitor', 'tests', 'test_capture.py'))
             self.assertEqual(frame['module'], __name__)
@@ -116,7 +117,21 @@ class CaptureExceptionTests(CaptureTestCase):
             self.assertTrue(frame['in_app'])
             self.assertEqual(len(frame['pre_context']), 5)
             self.assertLessEqual(len(frame['post_context']), 5)
-            self.assertNotIn('vars', frame)
+
+    def test_local_variables_are_sent_by_default_with_sensitive_names_and_card_numbers_filtered(self):
+        def charge():
+            amount = 49
+            api_token = 'sk_live_abc'
+            user_password = 'hunter2'
+            card = '4242 4242 4242 4242'
+            raise ValueError('declined')
+        try:
+            charge()
+        except ValueError as e:
+            cronitor.capture_exception(e)
+        frame_vars = self.only_event()['exception']['values'][0]['stacktrace']['frames'][-1]['vars']
+        self.assertEqual(frame_vars, {'amount': '49', 'api_token': '[Filtered]', 'user_password': '[Filtered]',
+                                      'card': '[Filtered]'})
 
     def test_implicit_context_is_chained(self):
         try:
@@ -277,7 +292,7 @@ class CaptureExceptionTests(CaptureTestCase):
             event_id = cronitor.capture_exception(e, extra={'blob': 'x' * 2000000})
         self.assertRegex(event_id, HEX32)
         event = self.only_event()
-        self.assertEqual(event['extra'], {'_trimmed': 'source context dropped; extra dropped: event over 900 KB'})
+        self.assertEqual(event['extra'], {'_trimmed': 'local variables dropped; source context dropped; extra dropped: event over 900 KB'})
         frame = event['exception']['values'][0]['stacktrace']['frames'][-1]
         self.assertEqual(frame['context_line'].strip(), "raise ValueError('x')")
         self.assertNotIn('pre_context', frame)
@@ -314,7 +329,7 @@ class CaptureExceptionTests(CaptureTestCase):
             self.assertEqual(len(frames), 20)
             self.assertEqual(frames[-1]['context_line'].strip(), "raise ValueError('bottom %d' % i)")
         self.assertTrue(event['extra']['_trimmed'].startswith(
-            'source context dropped; extra dropped; frames cut to the last 20 per exception'))
+            'local variables dropped; source context dropped; extra dropped; frames cut to the last 20 per exception'))
 
 
 class CaptureMessageTests(CaptureTestCase):

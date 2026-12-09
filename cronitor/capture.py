@@ -10,6 +10,7 @@ import logging
 import os
 import platform
 import random
+import re
 import reprlib
 import socket
 import sys
@@ -46,7 +47,9 @@ MAX_VARS = 50
 MAX_VAR_LENGTH = 256
 FILTERED = '[Filtered]'
 SENSITIVE_KEYS = ('password', 'passwd', 'pwd', 'secret', 'token', 'api_key', 'apikey', 'auth', 'credential',
-                  'session', 'csrf', 'cookie', 'private_key', 'card', 'cvv', 'ssn')
+                  'session', 'csrf', 'xsrf', 'cookie', 'private_key', 'access_key', 'accesskey', 'jwt', 'bearer',
+                  'signature', 'dsn', 'card', 'cvv', 'cvc', 'iban', 'ssn')
+_CARD_NUMBER = re.compile(r'^\D?(\d[ -]?){12,18}\d\D?$')
 
 EVENT_LEVELS = {
     'fatal': 'fatal', 'critical': 'fatal', 'error': 'error', 'warning': 'warning',
@@ -370,8 +373,20 @@ def _frame_vars(frame):
             text = _var_repr.repr(value)
         except Exception:
             text = '<unrepresentable %s>' % type(value).__name__
-        result[name] = _truncate(text, MAX_VAR_LENGTH)
+        result[name] = FILTERED if _is_card_number(text) else _truncate(text, MAX_VAR_LENGTH)
     return result
+
+
+def _is_card_number(text):
+    if len(text) > 40 or not _CARD_NUMBER.match(text):
+        return False
+    digits = [int(c) for c in text if c.isdigit()]
+    total = 0
+    for i, digit in enumerate(reversed(digits)):
+        if i % 2:
+            digit = digit * 2 - 9 if digit > 4 else digit * 2
+        total += digit
+    return total % 10 == 0
 
 
 def _source_context(path, lineno, module_globals):

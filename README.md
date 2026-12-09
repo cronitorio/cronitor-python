@@ -197,9 +197,9 @@ cronitor.init(
 
 #### Privacy
 
-By default, as in Sentry's SDK, no user, cookies or client IP addresses are collected automatically: `X-Forwarded-For` and similar headers are filtered. Set `send_default_pii=True` to add the logged-in Django user (id, username, email), the client IP, and cookies. `Authorization`, `Cookie` and API key headers, and form fields, cookies and local variables whose names look sensitive (password, secret, token, auth, session, card and similar) are always replaced with `[Filtered]`. A user you set with `cronitor.set_user()` is always sent.
+By default, as in Sentry's SDK, no user, cookies or client IP addresses are collected automatically: `X-Forwarded-For` and similar headers are filtered. Set `send_default_pii=True` to add the logged-in Django user (id, username, email), the client IP, and cookies. `Authorization`, `Cookie` and API key headers, and form fields, cookies and local variables whose names look sensitive (password, secret, token, api_key, auth, session, cookie, card, cvv, iban, jwt, signature and similar) are always replaced with `[Filtered]`, and so is any local variable whose value looks like a payment card number. A user you set with `cronitor.set_user()` is always sent.
 
-Local variables are not sent unless you set `include_local_variables=True`. Each frame then carries up to 50 variables, each cut to a 256-character `repr`.
+Local variables are sent by default, as in Sentry's SDK: each frame carries up to 50 variables, each a `repr` cut to 256 characters, with nested containers shortened. Turn them off with `include_local_variables=False` (or `cronitor.include_local_variables = False`).
 
 #### Capturing exceptions and messages
 
@@ -230,7 +230,7 @@ monitor.capture_exception()   # inside an except block, defaults to the current 
 monitor.capture_message('Import finished with warnings', level='warning')
 ```
 
-`capture_exception` and `capture_message` return the event id, or `None` if nothing was sent (for example when `cronitor.ingest_key` is not configured). Events include the exception chain (`raise ... from ...`), the members of an exception group, stack frames with five lines of source context, the hostname, release, and environment. Local variables are not sent unless `include_local_variables` is on. `fingerprint` accepts a string or a list of strings for custom grouping; omit it to use Cronitor's default grouping.
+`capture_exception` and `capture_message` return the event id, or `None` if nothing was sent (for example when `cronitor.ingest_key` is not configured). Events include the exception chain (`raise ... from ...`), the members of an exception group, stack frames with five lines of source context, the hostname, release, and environment. Local variables are included, with sensitive names and card numbers filtered (see Privacy); set `include_local_variables=False` to leave them out. `fingerprint` accepts a string or a list of strings for custom grouping; omit it to use Cronitor's default grouping.
 
 Queued events are flushed automatically when the process exits. Call `cronitor.flush(timeout=2.0)` to flush earlier, for example at the end of a serverless handler.
 
