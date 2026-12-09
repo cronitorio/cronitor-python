@@ -26,7 +26,8 @@ def install():
         request_scope.processors.append(_processor(request))
         with scope.use(request_scope):
             response = get_response(self, request)
-        if getattr(response, 'streaming', False) and not getattr(response, 'is_async', False):
+        if getattr(response, 'streaming', False) and not getattr(response, 'is_async', False) \
+                and not _is_file(response):
             response.streaming_content = _scoped_stream(response.streaming_content, request_scope)
         return response
     BaseHandler.get_response = patched_get_response
@@ -52,6 +53,12 @@ def install():
         _query_breadcrumb(sql)
         return executemany(self, sql, param_list)
     CursorWrapper.execute, CursorWrapper.executemany = patched_execute, patched_executemany
+
+
+def _is_file(response):
+    """True for a FileResponse the server can still send itself (wsgi.file_wrapper, sendfile).
+    Assigning streaming_content would make Django stream the file through Python instead."""
+    return getattr(response, 'file_to_stream', None) is not None
 
 
 def _scoped_stream(content, request_scope):

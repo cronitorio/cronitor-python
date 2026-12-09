@@ -32,6 +32,24 @@ def flask_integration_installed():
             flask.got_request_exception.disconnect(flask_integration._on_exception)
 
 
+@contextlib.contextmanager
+def django_integration_installed():
+    """Install the Django integration for the block, then put Django back as it was."""
+    from django.core.handlers.base import BaseHandler
+    from django.core.signals import got_request_exception
+    from django.db.backends.utils import CursorWrapper
+    from cronitor import django as django_integration
+    with patch.object(BaseHandler, 'get_response', BaseHandler.get_response), \
+            patch.object(BaseHandler, 'get_response_async', BaseHandler.get_response_async), \
+            patch.object(CursorWrapper, 'execute', CursorWrapper.execute), \
+            patch.object(CursorWrapper, 'executemany', CursorWrapper.executemany):
+        django_integration.install()
+        try:
+            yield
+        finally:
+            got_request_exception.disconnect(dispatch_uid='cronitor')
+
+
 class UncaughtExceptionTests(CaptureTestCase):
 
     def test_excepthook_sends_unhandled_event_and_calls_previous_hook(self):
@@ -99,24 +117,13 @@ class DjangoTests(CaptureTestCase):
             django.setup()
 
     def test_view_exception_is_unhandled_with_request_and_no_pii_by_default(self):
-        from django.core.handlers.base import BaseHandler
-        from django.core.signals import got_request_exception
-        from django.db.backends.utils import CursorWrapper
         from django.test import Client
-        from cronitor import django as django_integration
 
-        with patch.object(BaseHandler, 'get_response', BaseHandler.get_response), \
-                patch.object(BaseHandler, 'get_response_async', BaseHandler.get_response_async), \
-                patch.object(CursorWrapper, 'execute', CursorWrapper.execute), \
-                patch.object(CursorWrapper, 'executemany', CursorWrapper.executemany):
-            django_integration.install()
-            try:
-                Client(raise_request_exception=False).post(
-                    '/orders/123/checkout?coupon=FALL', {'amount': '5', 'password': 'pw'},
-                    HTTP_AUTHORIZATION='Bearer secret', HTTP_X_FORWARDED_FOR='203.0.113.9',
-                    HTTP_COOKIE='sessionid=abc')
-            finally:
-                got_request_exception.disconnect(dispatch_uid='cronitor')
+        with django_integration_installed():
+            Client(raise_request_exception=False).post(
+                '/orders/123/checkout?coupon=FALL', {'amount': '5', 'password': 'pw'},
+                HTTP_AUTHORIZATION='Bearer secret', HTTP_X_FORWARDED_FOR='203.0.113.9',
+                HTTP_COOKIE='sessionid=abc')
         event = self.only_event()
         self.assertEqual(event['exception']['values'][-1]['mechanism'], {'type': 'django', 'handled': False})
         self.assertEqual(event['transaction'], '/orders/{order_id}/checkout')
@@ -130,6 +137,23 @@ class DjangoTests(CaptureTestCase):
         self.assertNotIn('REMOTE_ADDR', request['env'])
         self.assertNotIn('user', event)
         self.assertEqual(event['breadcrumbs']['values'][-1]['category'], 'query')
+
+
+    def test_file_response_is_still_handed_to_the_servers_file_wrapper(self):
+        from django.core.handlers.wsgi import WSGIHandler
+
+        class FileWrapper(object):
+            """What gunicorn, uWSGI and wsgiref put in environ['wsgi.file_wrapper'] to send a file with sendfile."""
+
+            def __init__(self, filelike, block_size=8192):
+                self.filelike = filelike
+
+        environ = {'REQUEST_METHOD': 'GET', 'PATH_INFO': '/download', 'SERVER_NAME': 'testserver', 'SERVER_PORT': '80',
+                   'wsgi.url_scheme': 'http', 'wsgi.input': io.BytesIO(), 'wsgi.file_wrapper': FileWrapper}
+        with django_integration_installed():
+            result = WSGIHandler()(environ, lambda status, headers: None)
+        self.addCleanup(lambda: getattr(result, 'filelike', result).close())
+        self.assertIsInstance(result, FileWrapper)
 
 
 class WSGITests(CaptureTestCase):
@@ -502,8 +526,13 @@ def checkout(request, order_id):
     raise ValueError('declined')
 
 
+def download(request):
+    from django.http import FileResponse
+    return FileResponse(open(__file__, 'rb'))
+
+
 def __getattr__(name):
     if name == 'urlpatterns':
         from django.urls import path
-        return [path('orders/<int:order_id>/checkout', checkout)]
+        return [path('orders/<int:order_id>/checkout', checkout), path('download', download)]
     raise AttributeError(name)
