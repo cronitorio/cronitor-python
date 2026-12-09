@@ -21,10 +21,24 @@ def install():
     # Flask.__call__ is what a server calls, also when app.wsgi_app was replaced by middleware
     # (app.wsgi_app = ProxyFix(app.wsgi_app)) before init(). Flask.wsgi_app is what middleware
     # that was handed app.wsgi_app calls. Whichever runs first for a request opens its scope.
+    _connect_signals(flask)
     for entry in ('__call__', 'wsgi_app'):
         setattr(flask.Flask, entry, _scoped(getattr(flask.Flask, entry)))
-    flask.request_started.connect(_on_request_started, weak=False)
-    flask.got_request_exception.connect(_on_exception, weak=False)
+
+
+def _connect_signals(flask):
+    """Connect both signals or neither. This runs before anything is patched, so a Flask
+    without signals (older than 2.3 with no blinker installed) is left exactly as it was."""
+    try:
+        flask.request_started.connect(_on_request_started, weak=False)
+        flask.got_request_exception.connect(_on_exception, weak=False)
+    except Exception as e:
+        try:
+            flask.request_started.disconnect(_on_request_started)
+        except Exception:
+            pass
+        raise RuntimeError('Flask signals cannot be used (%s). Flask older than 2.3 needs the blinker '
+                           'package for them: pip install blinker' % e)
 
 
 def _scoped(entry):

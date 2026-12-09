@@ -537,6 +537,23 @@ class FlaskTests(CaptureTestCase):
         self.assertEqual(second['tags'], {})
         self.assertNotIn('user', second)
 
+    def test_without_signals_nothing_is_patched_and_a_warning_says_so(self):
+        # Flask older than 2.3 raises this from every signal method when blinker is not installed
+        import flask
+        no_blinker = RuntimeError('Signalling support is unavailable because the blinker library is not installed.')
+        call, wsgi_app = flask.Flask.__call__, flask.Flask.wsgi_app
+        with patch.object(flask.Flask, '__call__', call), patch.object(flask.Flask, 'wsgi_app', wsgi_app), \
+                patch.object(integrations, '_installed', set()), \
+                patch.object(flask.request_started, 'connect', side_effect=no_blinker), \
+                patch.object(flask.request_started, 'disconnect', side_effect=no_blinker):
+            with self.assertLogs('cronitor', 'WARNING') as logs:
+                integrations._install_framework('flask', 'flask')
+            self.assertNotIn('flask', integrations._installed)
+            self.assertIs(flask.Flask.__call__, call)
+            self.assertIs(flask.Flask.wsgi_app, wsgi_app)
+        self.assertIn('the flask integration was not installed', logs.output[0])
+        self.assertIn('blinker', logs.output[0])
+
     def test_json_body_that_is_a_list_is_scrubbed(self):
         import flask
         from cronitor import flask as flask_integration
