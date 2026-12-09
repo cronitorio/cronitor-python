@@ -15,7 +15,7 @@ import requests
 from unittest.mock import patch
 
 import cronitor
-from cronitor import ingest
+from cronitor import capture, ingest
 from cronitor.tests.envelope_parser import RecordingSend
 
 FAKE_INGEST_KEY = 'capture_ingest_key_1234'
@@ -41,9 +41,8 @@ class CaptureTestCase(unittest.TestCase):
     """Installs a recording transport and known settings for each test."""
 
     def setUp(self):
-        self._saved = {name: getattr(cronitor, name) for name in
-                       ('api_key', 'ingest_key', 'ingest_url', 'environment', 'release',
-                        'capture_exceptions', 'include_local_variables', '_initialized')}
+        # every option is restored, so a test can set any of them
+        self._saved = {name: getattr(cronitor, name) for name in cronitor.INIT_OPTIONS + ('_initialized',)}
         cronitor.api_key = 'rest-api-key'
         cronitor.ingest_key = FAKE_INGEST_KEY
         cronitor.ingest_url = ingest.DEFAULT_INGEST_URL
@@ -68,6 +67,49 @@ class CaptureTestCase(unittest.TestCase):
         events = self.flushed_events()
         self.assertEqual(len(events), 1, events)
         return events[0]
+
+
+class BeforeSendTests(CaptureTestCase):
+
+    def test_before_send_can_change_the_event_and_gets_the_exception_as_a_hint(self):
+        hints = []
+
+        def before_send(event, hint):
+            hints.append(hint)
+            event['extra'].pop('ssn')
+            event['tags']['scrubbed'] = 'yes'
+            return event
+        cronitor.before_send = before_send
+        try:
+            raise ValueError('x')
+        except ValueError as e:
+            event_id = cronitor.capture_exception(e, extra={'ssn': '078-05-1120', 'batch': 1})
+        event = self.only_event()
+        self.assertEqual((event['event_id'], event['extra'], event['tags']), (event_id, {'batch': 1}, {'scrubbed': 'yes'}))
+        self.assertIs(hints[0]['exc_info'][0], ValueError)
+
+    def test_before_send_returning_none_drops_the_event(self):
+        cronitor.before_send = lambda event, hint: None if event['level'] == 'info' else event
+        self.assertIsNone(cronitor.capture_message('noise'))
+        self.assertIsNotNone(cronitor.capture_message('signal', level='warning'))
+        self.assertEqual([event['message']['formatted'] for event in self.flushed_events()], ['signal'])
+
+    def test_before_send_that_raises_drops_the_event(self):
+        def before_send(event, hint):
+            event['extra'].pop('ssn')
+            raise RuntimeError('scrubber bug')        # after a partial scrub, or before any
+        cronitor.before_send = before_send
+        with self.assertLogs('cronitor.capture', 'WARNING') as logs:
+            self.assertIsNone(cronitor.capture_message('lookup failed', extra={'ssn': '078-05-1120'}))
+            try:
+                raise ValueError('x')
+            except ValueError as e:
+                self.assertIsNone(cronitor.capture_exception(e, extra={'ssn': '078-05-1120'}))
+                self.assertFalse(hasattr(e, capture.CAPTURED_ATTRIBUTE))
+        self.assertEqual(self.flushed_events(), [])
+        self.assertEqual(len(logs.records), 2)
+        self.assertIn('before_send failed, the event was dropped', logs.output[0])
+        self.assertNotIn('078-05-1120', ''.join(logs.output))
 
 
 class PackageLoggerTests(unittest.TestCase):

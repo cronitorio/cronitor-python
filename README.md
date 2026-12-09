@@ -210,6 +210,8 @@ cronitor.init(
 )
 ```
 
+If `before_send` raises, the event is dropped and a warning is logged: a scrubbing hook that fails never lets the unscrubbed event out.
+
 #### Privacy
 
 By default, as in Sentry's SDK, no user, cookies or client IP addresses are collected automatically: `X-Forwarded-For` and similar headers are filtered. Set `send_default_pii=True` to add the logged-in user (Django's `request.user`, Flask-Login's `current_user`, or Starlette's `request.user`), the client IP, and cookies. `Authorization`, `Cookie` and API key headers, and form fields, cookies and local variables whose names look sensitive (password, secret, token, api_key, auth, session, cookie, card, cvv, iban, jwt, signature and similar) are always replaced with `[Filtered]`, and so is any local variable whose value looks like a payment card number. A user you set with `cronitor.set_user()` is always sent.

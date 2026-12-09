@@ -159,7 +159,10 @@ def _submit_event(event, hint):
         try:
             event = before_send(event, hint)
         except Exception as e:
-            _log.warning('Cronitor before_send failed, sending the event unchanged: %s', e)
+            # before_send is where an application scrubs its events: one that fails must not
+            # let the unscrubbed event out
+            _log.warning('Cronitor before_send failed, the event was dropped: %s: %s', type(e).__name__, e)
+            return None
         if not isinstance(event, dict):
             return None
         event.setdefault('event_id', event_id)
