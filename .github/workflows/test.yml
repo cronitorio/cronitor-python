@@ -37,9 +37,18 @@ jobs:
       matrix:
         # every version setup.py declares, from python_requires up (test_packaging.py keeps them equal)
         python-version: ["3.8", "3.9", "3.10", "3.11", "3.12", "3.13", "3.14", "3.15"]
+        include:
+          # setup-python has no 3.8 or 3.9 build for the ubuntu-latest image, so these run in the
+          # official Python image. An empty `container` means the job runs on the runner itself.
+          - python-version: "3.8"
+            container: python:3.8-slim
+          - python-version: "3.9"
+            container: python:3.9-slim
+    container: ${{ matrix.container }}
     steps:
       - uses: actions/checkout@v7
       - name: Set up Python ${{ matrix.python-version }}
+        if: ${{ !matrix.container }}
         uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python-version }}
@@ -138,6 +147,7 @@ jobs:
           # also cover what a user gets: setup.py's unpinned dependencies, on the minimum Python too.
           - name: Django 4.2 LTS, Flask 2.2, FastAPI 0.100, Celery 5.3
             python-version: "3.8"
+            container: python:3.8-slim
             frameworks: django==4.2.* flask==2.2.* werkzeug<3 blinker fastapi==0.100.* httpx<0.28 celery==5.3.*
           - name: Django 4.2 LTS, Flask 2.3
             python-version: "3.11"
@@ -145,9 +155,11 @@ jobs:
           - name: Django 5.2 LTS, Flask 3
             python-version: "3.12"
             frameworks: django==5.2.* flask==3.* fastapi httpx celery
+    container: ${{ matrix.container }}
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
+        if: ${{ !matrix.container }}
         with:
           python-version: ${{ matrix.python-version }}
           cache: pip
