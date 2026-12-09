@@ -178,7 +178,7 @@ application = CronitorWSGIMiddleware(application)  # WSGI
 app = CronitorASGIMiddleware(app)                  # ASGI (HTTP and websockets)
 ```
 
-Each request then runs in its own scope, and an exception that escapes the app, including while a streamed WSGI response is iterated, is sent as unhandled with the request.
+Each request then runs in its own scope, and an exception that escapes the app, including while a streamed WSGI response is iterated, is sent as unhandled with the request. The transaction is the request path with id-like segments replaced by `{id}`, for example `/orders/{id}/checkout`. Like Sentry's raw WSGI and ASGI middleware, these events never include cookies; the raw ASGI middleware also leaves out the client IP.
 
 The last 100 breadcrumbs (`max_breadcrumbs`) are attached to each event. `cronitor.init(integrations=False)` sets options without installing anything. Settings you assign directly, such as `cronitor.ingest_key = ...`, keep working.
 

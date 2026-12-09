@@ -129,8 +129,10 @@ class WSGITests(CaptureTestCase):
                 raise ValueError('stream broke')
             return body()
 
-        environ = {'REQUEST_METHOD': 'GET', 'PATH_INFO': '/export', 'QUERY_STRING': 'q=1', 'SERVER_NAME': 'localhost',
+        environ = {'REQUEST_METHOD': 'GET', 'PATH_INFO': '/export/123/550e8400-e29b-41d4-a716-446655440000',
+                   'QUERY_STRING': 'q=1', 'SERVER_NAME': 'localhost',
                    'SERVER_PORT': '8000', 'HTTP_HOST': 'shop.test', 'HTTP_AUTHORIZATION': 'Bearer secret',
+                   'HTTP_COOKIE': 'sessionid=abc',
                    'REMOTE_ADDR': '203.0.113.9', 'wsgi.url_scheme': 'https'}
         response = CronitorWSGIMiddleware(app)(environ, lambda status, headers: None)
         with self.assertRaises(ValueError):
@@ -141,12 +143,49 @@ class WSGITests(CaptureTestCase):
         self.assertEqual(event['exception']['values'][-1]['mechanism'], {'type': 'wsgi', 'handled': False})
         self.assertEqual(event['tags'], {'order': '123'})
         self.assertEqual(event['breadcrumbs']['values'][-1]['message'], 'streamed first chunk')
-        self.assertEqual(event['request']['url'], 'https://shop.test/export')
+        self.assertEqual(event['request']['url'], 'https://shop.test/export/123/550e8400-e29b-41d4-a716-446655440000')
+        self.assertEqual(event['transaction'], '/export/{id}/{id}')
         self.assertEqual(event['exception']['values'][-1]['stacktrace']['frames'][0]['function'], 'body')
         self.assertEqual(event['request']['headers']['Authorization'], '[Filtered]')
         self.assertNotIn('REMOTE_ADDR', event['request']['env'])
+        with patch.object(cronitor, 'send_default_pii', True):
+            with self.assertRaises(ValueError):
+                list(CronitorWSGIMiddleware(app)(environ, lambda status, headers: None))
+            pii_event = self.flushed_events()[-1]
+        self.assertNotIn('cookies', pii_event['request'])
+        self.assertEqual(pii_event['user'], {'ip_address': '203.0.113.9'})
         self.assertEqual(after['tags'], {})
         self.assertNotIn('request', after)
+
+
+class ASGITests(CaptureTestCase):
+
+    def test_raw_asgi_error_has_normalized_path_transaction_and_no_cookies_or_user_ip(self):
+        import asyncio
+        from cronitor.asgi import CronitorASGIMiddleware
+
+        async def app(asgi_scope, receive, send):
+            raise ValueError('asgi boom')
+
+        async def receive():
+            return {'type': 'http.request', 'body': b''}
+
+        async def send(message):
+            pass
+
+        asgi_scope = {'type': 'http', 'method': 'GET', 'scheme': 'http', 'path': '/users/42/orders/abc123def456abc123',
+                      'query_string': b'', 'server': ('shop.test', 80), 'client': ('203.0.113.9', 5000),
+                      'headers': [(b'host', b'shop.test'), (b'cookie', b'sessionid=abc'),
+                                  (b'x-forwarded-for', b'198.51.100.7')]}
+        with patch.object(cronitor, 'send_default_pii', True):
+            with self.assertRaises(ValueError):
+                asyncio.run(CronitorASGIMiddleware(app)(asgi_scope, receive, send))
+        event = self.only_event()
+        self.assertEqual(event['exception']['values'][-1]['mechanism'], {'type': 'asgi', 'handled': False})
+        self.assertEqual(event['transaction'], '/users/{id}/orders/{id}')
+        self.assertNotIn('cookies', event['request'])
+        self.assertEqual(event['request']['env'], {'REMOTE_ADDR': '203.0.113.9'})
+        self.assertNotIn('user', event)
 
 
 @unittest.skipUnless(HAS_FLASK, 'flask is not installed')

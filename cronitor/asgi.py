@@ -14,6 +14,7 @@ class CronitorASGIMiddleware(object):
         self.app = app
         self.mechanism = mechanism
         self.transaction = transaction
+        self.raw = mechanism == 'asgi'
 
     async def __call__(self, asgi_scope, receive, send):
         if asgi_scope.get('type') not in ('http', 'websocket'):
@@ -22,7 +23,7 @@ class CronitorASGIMiddleware(object):
         root_path = asgi_scope.get('root_path', '')
         with scope.isolated() as request_scope:
             request_scope.processors.append(
-                lambda event: add_request(event, asgi_scope, self.transaction, body, root_path))
+                lambda event: add_request(event, asgi_scope, self.transaction, body, root_path, self.raw))
             try:
                 return await self.app(asgi_scope, body.receive, send)
             except Exception as e:
@@ -67,29 +68,34 @@ def _headers(asgi_scope):
         yield name.decode('latin-1').lower(), value.decode('latin-1')
 
 
+def request_path(asgi_scope):
+    root_path, path = asgi_scope.get('root_path', ''), asgi_scope.get('path', '')
+    return path if path.startswith(root_path) else root_path + path
+
+
 def request_url(asgi_scope, headers):
     scheme = asgi_scope.get('scheme') or ('ws' if asgi_scope.get('type') == 'websocket' else 'http')
     host = headers.get('host')
     if not host:
         server = asgi_scope.get('server') or ('', None)
         host = server[0] if server[1] in (None, 80, 443) else '%s:%s' % server
-    root_path, path = asgi_scope.get('root_path', ''), asgi_scope.get('path', '')
-    if not path.startswith(root_path):
-        path = root_path + path
-    return '%s://%s%s' % (scheme, host, path)
+    return '%s://%s%s' % (scheme, host, request_path(asgi_scope))
 
 
-def add_request(event, asgi_scope, transaction=None, body=None, root_path=''):
+def add_request(event, asgi_scope, transaction=None, body=None, root_path='', raw=True):
     try:
+        headers = dict(_headers(asgi_scope))
         name = transaction(asgi_scope, root_path) if transaction else None
+        if raw:
+            name = web.normalized_path(request_path(asgi_scope))
         if name:
             event.setdefault('transaction', name)
-        raw = dict(_headers(asgi_scope))
         client = asgi_scope.get('client') or (None, None)
         query = asgi_scope.get('query_string') or b''
         event.setdefault('request', web.request(
-            request_url(asgi_scope, raw), asgi_scope.get('method', 'GET' if asgi_scope.get('type') == 'http' else None),
-            query.decode('latin-1') if isinstance(query, bytes) else query, raw.items(), raw.get('cookie'), client[0]))
+            request_url(asgi_scope, headers), asgi_scope.get('method', 'GET' if asgi_scope.get('type') == 'http' else None),
+            query.decode('latin-1') if isinstance(query, bytes) else query, headers.items(),
+            None if raw else headers.get('cookie'), client[0]))
         data = body.data() if body is not None else None
         if data is not None and isinstance(event.get('request'), dict):
             event['request']['data'] = data
@@ -98,6 +104,7 @@ def add_request(event, asgi_scope, transaction=None, body=None, root_path=''):
         if user is not None and getattr(user, 'is_authenticated', False):
             identity = {'username': str(getattr(user, 'display_name', '') or getattr(user, 'username', ''))}
             identity = {k: v for k, v in identity.items() if v}
-        web.set_user(event, identity, raw.get('x-forwarded-for'), client[0])
+        if not raw:
+            web.set_user(event, identity, headers.get('x-forwarded-for'), client[0])
     except Exception:
         pass

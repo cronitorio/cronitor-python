@@ -1,4 +1,5 @@
 """Request data shared by the web integrations, with the PII rules applied."""
+import re
 from http.cookies import SimpleCookie
 
 import cronitor
@@ -89,3 +90,17 @@ def set_user(event, user, forwarded_for=None, remote_addr=None):
         user['ip_address'] = ip
     if user:
         event['user'] = user
+
+
+_ID_SEGMENT = re.compile(
+    r'^(?:\d+'
+    r'|[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}'
+    r'|(?=[0-9a-fA-F]*\d)[0-9a-fA-F]{16,}'
+    r'|[A-Z0-9]{26}'
+    r'|(?=[A-Za-z0-9_-]*\d)(?=[A-Za-z0-9_-]*[A-Za-z])[A-Za-z0-9_-]{20,})$')
+
+
+def normalized_path(path):
+    """``path`` with id-like segments (numbers, UUIDs, long hex, ULIDs, long mixed tokens) replaced by ``{id}``."""
+    segments = (path or '/').split('/')
+    return '/'.join('{id}' if _ID_SEGMENT.match(segment) else segment for segment in segments) or '/'
