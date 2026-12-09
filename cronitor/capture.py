@@ -8,6 +8,9 @@ import contextvars
 import linecache
 import logging
 import os
+import platform
+import random
+import reprlib
 import socket
 import sys
 import sysconfig
@@ -16,7 +19,7 @@ import uuid
 from collections import namedtuple
 
 import cronitor
-from . import ingest
+from . import ingest, scope
 
 _log = logging.getLogger(__name__)
 
@@ -37,6 +40,11 @@ MAX_CHAINED_EXCEPTIONS = 10
 MAX_FRAMES = 100
 MAX_LINE_LENGTH = 1000
 CONTEXT_LINES = 5
+MAX_VARS = 50
+MAX_VAR_LENGTH = 256
+FILTERED = '[Filtered]'
+SENSITIVE_KEYS = ('password', 'passwd', 'pwd', 'secret', 'token', 'api_key', 'apikey', 'auth', 'credential',
+                  'session', 'csrf', 'cookie', 'private_key', 'card', 'cvv', 'ssn')
 
 EVENT_LEVELS = {
     'fatal': 'fatal', 'critical': 'fatal', 'error': 'error', 'warning': 'warning',
@@ -97,14 +105,20 @@ def capture_unhandled(exc, monitor, series, env, mechanism):
 # events
 
 def _capture_exception(exc, monitor=None, series=None, level='error', tags=None, extra=None,
-                       fingerprint=None, env=None, mechanism='generic', handled=True):
+                       fingerprint=None, env=None, mechanism='generic', handled=True, fields=None):
     try:
         exc_info = _exc_info(exc)
         if exc_info is None:
             return None
+        sent = getattr(exc_info[1], CAPTURED_ATTRIBUTE, None)
+        if sent is not None:
+            return sent
+        if _ignored(exc_info[1]):
+            return None
         event = _base_event(level, monitor, series, tags, extra, fingerprint, env)
+        event.update(fields or {})
         event['exception'] = {'values': _exception_values(exc_info, mechanism, handled)}
-        event_id = _submit_event(event)
+        event_id = _submit_event(event, {'exc_info': exc_info})
         if event_id is not None:
             _mark_captured(exc_info[1], event_id)
         return event_id
@@ -114,20 +128,48 @@ def _capture_exception(exc, monitor=None, series=None, level='error', tags=None,
 
 
 def _capture_message(message, level='info', monitor=None, series=None, tags=None, extra=None,
-                     fingerprint=None, env=None):
+                     fingerprint=None, env=None, fields=None):
     try:
         event = _base_event(level, monitor, series, tags, extra, fingerprint, env)
         event['message'] = {'formatted': _truncate(_safe_str(message), MAX_MESSAGE_LENGTH)}
-        return _submit_event(event)
+        event.update(fields or {})
+        return _submit_event(event, {})
     except Exception as e:
         _log.warning('Cronitor could not capture a message: %s', e)
         return None
 
 
-def _submit_event(event):
+def _submit_event(event, hint):
+    rate = cronitor.sample_rate
+    if rate is not None and rate < 1 and random.random() >= rate:
+        return None
+    before_send = cronitor.before_send
+    if before_send is not None:
+        try:
+            event = before_send(event, hint)
+        except Exception as e:
+            _log.warning('Cronitor before_send failed, sending the event unchanged: %s', e)
+        if event is None:
+            return None
     if ingest.submit_event(event):
         return event['event_id']
     return None
+
+
+def _ignored(exc_value):
+    for entry in cronitor.ignore_errors or ():
+        if isinstance(entry, str):
+            if any(entry in (cls.__name__, '%s.%s' % (cls.__module__, cls.__qualname__))
+                   for cls in type(exc_value).__mro__):
+                return True
+        elif isinstance(entry, type) and isinstance(exc_value, entry):
+            return True
+    return False
+
+
+def is_sensitive(key):
+    key = _safe_str(key).lower()
+    return any(word in key for word in SENSITIVE_KEYS)
 
 
 def _mark_captured(exc_value, event_id):
@@ -165,7 +207,8 @@ def _binding(monitor, series, env):
 
 
 def _base_event(level, monitor, series, tags, extra, fingerprint, env):
-    user_tags = dict(tags or {})
+    user_tags = dict(scope.current().tags)
+    user_tags.update(tags or {})
     if monitor is None:
         monitor = user_tags.get(MONITOR_TAG)
     if series is None:
@@ -201,7 +244,22 @@ def _base_event(level, monitor, series, tags, extra, fingerprint, env):
         event['release'] = _truncate(_safe_str(cronitor.release), MAX_FIELD_LENGTH)
     if env:
         event['environment'] = _truncate(_safe_str(env), MAX_FIELD_LENGTH)
-    return event
+    event['contexts'] = _default_contexts()
+    return scope.current().apply(event)
+
+
+_contexts = None
+
+
+def _default_contexts():
+    global _contexts
+    if _contexts is None:
+        _contexts = {
+            'runtime': {'name': platform.python_implementation(), 'version': platform.python_version(),
+                        'build': sys.version},
+            'os': {'name': platform.system(), 'version': platform.release()},
+        }
+    return {name: dict(value) for name, value in _contexts.items()}
 
 
 def _walk_chain(exc_info):
@@ -275,7 +333,7 @@ def _frame(frame, lineno):
     module = frame.f_globals.get('__name__')
     abs_path = path if path.startswith('<') else os.path.abspath(path)
     pre_context, context_line, post_context = _source_context(path, lineno, frame.f_globals)
-    return {
+    result = {
         'filename': _filename_for_module(module, abs_path),
         'abs_path': abs_path,
         'function': code.co_name,
@@ -286,6 +344,30 @@ def _frame(frame, lineno):
         'post_context': post_context,
         'in_app': _in_app(abs_path),
     }
+    if cronitor.include_local_variables:
+        result['vars'] = _frame_vars(frame)
+    return result
+
+
+_var_repr = reprlib.Repr()
+_var_repr.maxlevel = 3
+_var_repr.maxstring = _var_repr.maxother = MAX_VAR_LENGTH
+_var_repr.maxlist = _var_repr.maxtuple = _var_repr.maxdict = _var_repr.maxset = 10
+
+
+def _frame_vars(frame):
+    result = {}
+    for name, value in list(frame.f_locals.items())[:MAX_VARS]:
+        name = _safe_str(name)
+        if is_sensitive(name):
+            result[name] = FILTERED
+            continue
+        try:
+            text = _var_repr.repr(value)
+        except Exception:
+            text = '<unrepresentable %s>' % type(value).__name__
+        result[name] = _truncate(text, MAX_VAR_LENGTH)
+    return result
 
 
 def _source_context(path, lineno, module_globals):

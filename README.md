@@ -144,6 +144,63 @@ cronitor.environment = 'production'                    # optional, or CRONITOR_E
 cronitor.release = '2.4.1'                             # optional, or CRONITOR_RELEASE
 ```
 
+#### Automatic capture with `cronitor.init()`
+
+`cronitor.init()` sets any of the options below and installs automatic capture. Call it once at startup, for Django in `settings.py`:
+
+```python
+import cronitor
+
+cronitor.init(
+    ingest_key='<ingest_key>',
+    environment='production',
+    release='2.4.1',
+)
+```
+
+After `init()`:
+
+- An exception that nothing catches, in the main thread or any other thread, is sent as unhandled (`sys.excepthook`, `threading.excepthook`).
+- Log records at `ERROR` and above are sent as events with the logger name and the message template and arguments, and with the exception when the record has one (`logger.exception`). Records at `INFO` and above are kept as breadcrumbs. Change the thresholds with `log_event_level` and `log_breadcrumb_level` (`None` turns either off). The SDK's own `cronitor` loggers are ignored.
+- Outbound HTTP requests made with `http.client` (and so `requests`, `urllib3` and `urllib`) are kept as breadcrumbs with the method, URL without the query string, and status.
+- When Django is importable, every request runs in its own scope and an exception that escapes a view is sent as unhandled with the request (URL, method, query string, headers, form fields) and the URL route as the transaction, for example `/orders/{order_id}/checkout`. SQL queries are kept as breadcrumbs, without their parameters. Pass `django=False` to skip it.
+
+The last 100 breadcrumbs (`max_breadcrumbs`) are attached to each event. `cronitor.init(integrations=False)` sets options without installing anything. Settings you assign directly, such as `cronitor.ingest_key = ...`, keep working.
+
+#### User, tags, extra and context
+
+```python
+cronitor.set_user({'id': '42', 'email': 'ada@example.com'})
+cronitor.set_tag('tenant', 'acme')
+cronitor.set_extra('batch', 42)
+cronitor.set_context('order', {'id': 'ord_7', 'total': 49})
+cronitor.add_breadcrumb(message='cache warmed', category='cache')
+```
+
+These apply to every later event from the same scope. Inside a Django request they last for that request only; use `with cronitor.scope.isolated():` to get the same isolation around other units of work. Tags and extra passed to `capture_exception` or `capture_message` win over the scope's. Every event also carries `runtime` and `os` contexts.
+
+#### Filtering and sampling
+
+```python
+def before_send(event, hint):
+    if event.get('logger') == 'noisy.module':
+        return None          # drop it
+    return event             # or a changed copy
+
+cronitor.init(
+    ingest_key='<ingest_key>',
+    before_send=before_send,               # hint['exc_info'] holds the exception, when there is one
+    ignore_errors=[KeyboardInterrupt, 'myapp.errors.Expected'],   # classes, or class names
+    sample_rate=0.5,                       # send half of the events
+)
+```
+
+#### Privacy
+
+By default, as in Sentry's SDK, no user, cookies or client IP addresses are collected automatically: `X-Forwarded-For` and similar headers are filtered. Set `send_default_pii=True` to add the logged-in Django user (id, username, email), the client IP, and cookies. `Authorization`, `Cookie` and API key headers, and form fields, cookies and local variables whose names look sensitive (password, secret, token, auth, session, card and similar) are always replaced with `[Filtered]`. A user you set with `cronitor.set_user()` is always sent.
+
+Local variables are not sent unless you set `include_local_variables=True`. Each frame then carries up to 50 variables, each cut to a 256-character `repr`.
+
 #### Capturing exceptions and messages
 
 ```python
@@ -173,7 +230,7 @@ monitor.capture_exception()   # inside an except block, defaults to the current 
 monitor.capture_message('Import finished with warnings', level='warning')
 ```
 
-`capture_exception` and `capture_message` return the event id, or `None` if nothing was sent (for example when `cronitor.ingest_key` is not configured). Events include the exception chain (`raise ... from ...`), the members of an exception group, stack frames with five lines of source context, the hostname, release, and environment. Local variables are never sent. `fingerprint` accepts a string or a list of strings for custom grouping; omit it to use Cronitor's default grouping.
+`capture_exception` and `capture_message` return the event id, or `None` if nothing was sent (for example when `cronitor.ingest_key` is not configured). Events include the exception chain (`raise ... from ...`), the members of an exception group, stack frames with five lines of source context, the hostname, release, and environment. Local variables are not sent unless `include_local_variables` is on. `fingerprint` accepts a string or a list of strings for custom grouping; omit it to use Cronitor's default grouping.
 
 Queued events are flushed automatically when the process exits. Call `cronitor.flush(timeout=2.0)` to flush earlier, for example at the end of a serverless handler.
 
@@ -193,7 +250,7 @@ def import_orders():
     ...
 ```
 
-An exception is sent once: if your code already passed it to `capture_exception`, or an inner `@cronitor.job` captured it, it is not sent again when it leaves the job.
+An exception is sent once: if your code already passed it to `capture_exception`, an inner `@cronitor.job` captured it, or a log record or integration sent it, it is not sent again.
 
 Exceptions and messages captured while a `@cronitor.job` runs are bound to that monitor and run automatically via a `ContextVar`. Threads started inside a job do not inherit this binding, so pass `monitor=` and `series=` explicitly to captures made from worker threads (`cronitor.capture.current_job()` returns the active binding).
 
