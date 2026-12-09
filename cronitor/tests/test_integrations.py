@@ -498,9 +498,13 @@ class RequestSecretsInLocalsTests(CaptureTestCase):
         async def login(request: fastapi.Request, payload: dict):
             raise ValueError('fastapi boom')
 
+        async def from_client(asgi_scope, receive, send):
+            # sets the client address the way a server does; TestClient(client=...) needs Starlette 0.35
+            await app(dict(asgi_scope, client=('203.0.113.9', 5000)), receive, send)
+
         with patch.object(Starlette, '__call__', Starlette.__call__):
             starlette_integration.install()
-            TestClient(app, raise_server_exceptions=False, client=('203.0.113.9', 5000)).post(
+            TestClient(from_client, raise_server_exceptions=False).post(
                 '/login', json={'username': 'ada', 'password': 'hunter2'},
                 headers={'Authorization': 'Bearer secret-token', 'Cookie': 'sessionid=abc123', 'X-Api-Key': 'key-1'})
         event = self.only_event()
