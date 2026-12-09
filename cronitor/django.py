@@ -7,13 +7,15 @@ transaction. SQL queries become breadcrumbs.
 import re
 
 import cronitor
-from . import capture, scope
+from . import capture, integrations, scope
 
-ALWAYS_FILTERED_HEADERS = frozenset(('authorization', 'proxy-authorization', 'cookie', 'set-cookie', 'x-api-key',
-                                     'x-csrftoken'))
-IP_HEADERS = frozenset(('x-forwarded-for', 'x-real-ip', 'forwarded', 'cf-connecting-ip', 'true-client-ip'))
+ALWAYS_FILTERED_HEADERS = frozenset(('authorization', 'proxy-authorization', 'cookie', 'set-cookie', 'x-api-key'))
+IP_HEADERS = frozenset(('x-forwarded-for', 'x-real-ip', 'forwarded', 'cf-connecting-ip', 'true-client-ip', 'x-client-ip',
+                        'x-cluster-client-ip'))
 MAX_BODY_FIELDS = 100
 _ROUTE_PARAM = re.compile(r'<(?:[^>:]+:)?([^>]+)>')
+_REGEX_GROUP = re.compile(r'\(\?P<(\w+)>[^)]*\)')
+IGNORED_LOGGERS = ('django.server', 'django.security.DisallowedHost')
 
 
 def install():
@@ -38,6 +40,7 @@ def install():
         BaseHandler.get_response_async = patched_get_response_async
 
     got_request_exception.connect(_on_request_exception, weak=False, dispatch_uid='cronitor')
+    integrations.ignored_loggers.update(IGNORED_LOGGERS)
 
     execute, executemany = CursorWrapper.execute, CursorWrapper.executemany
 
@@ -89,7 +92,10 @@ def transaction(request):
     route = getattr(match, 'route', None)
     if not route:
         return None
-    route = _ROUTE_PARAM.sub(r'{\1}', route)
+    if route.startswith('^') or '(?P<' in route:
+        route = _REGEX_GROUP.sub(r'{\1}', route).lstrip('^').rstrip('$')
+    else:
+        route = _ROUTE_PARAM.sub(r'{\1}', route)
     return route if route.startswith('/') else '/' + route
 
 
@@ -99,7 +105,7 @@ def request_data(request):
     headers = {}
     for name, value in request.headers.items():
         lower = name.lower()
-        if lower in ALWAYS_FILTERED_HEADERS or (not pii and lower in IP_HEADERS):
+        if lower in ALWAYS_FILTERED_HEADERS or capture.is_sensitive(lower) or (not pii and lower in IP_HEADERS):
             headers[name] = capture.FILTERED
         else:
             headers[name] = value
@@ -128,12 +134,7 @@ def _host(request):
 
 
 def _body(request):
-    if request.method in ('GET', 'HEAD', 'OPTIONS'):
-        return None
-    try:
-        post = request.POST
-    except Exception:
-        return None
+    post = request.__dict__.get('_post')
     if not post:
         return None
     return _scrubbed({key: post.get(key) for key in list(post.keys())[:MAX_BODY_FIELDS]})
@@ -144,15 +145,17 @@ def _scrubbed(values):
 
 
 def user_data(request):
-    user = getattr(request, 'user', None)
-    if user is None or not getattr(user, 'is_authenticated', False):
-        result = {}
-    else:
-        result = {'id': str(user.pk)}
-        for field in ('username', 'email'):
-            value = getattr(user, field, None)
-            if value:
-                result[field] = str(value)
+    result = {}
+    try:
+        user = getattr(request, 'user', None)
+        if user is not None and getattr(user, 'is_authenticated', False):
+            result['id'] = str(user.pk)
+            for field in ('username', 'email'):
+                value = getattr(user, field, None)
+                if value:
+                    result[field] = str(value)
+    except Exception:
+        pass
     forwarded = request.META.get('HTTP_X_FORWARDED_FOR')
     ip = forwarded.split(',')[0].strip() if forwarded else request.META.get('REMOTE_ADDR')
     if ip:

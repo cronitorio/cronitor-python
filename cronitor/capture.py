@@ -27,6 +27,8 @@ MONITOR_TAG = 'cronitor.monitor'
 SERIES_TAG = 'cronitor.series'
 # set on an exception once it is sent, to the id of its event
 CAPTURED_ATTRIBUTE = '_cronitor_event_id'
+# set on an exception once any capture has processed it, sent or dropped
+SEEN_ATTRIBUTE = '_cronitor_seen'
 
 MAX_VALUE_LENGTH = 4000
 MAX_MESSAGE_LENGTH = 4000
@@ -110,9 +112,9 @@ def _capture_exception(exc, monitor=None, series=None, level='error', tags=None,
         exc_info = _exc_info(exc)
         if exc_info is None:
             return None
-        sent = getattr(exc_info[1], CAPTURED_ATTRIBUTE, None)
-        if sent is not None:
-            return sent
+        if mechanism != 'generic' and getattr(exc_info[1], SEEN_ATTRIBUTE, False):
+            return getattr(exc_info[1], CAPTURED_ATTRIBUTE, None)
+        _mark(exc_info[1], SEEN_ATTRIBUTE, True)
         if _ignored(exc_info[1]):
             return None
         event = _base_event(level, monitor, series, tags, extra, fingerprint, env)
@@ -120,7 +122,7 @@ def _capture_exception(exc, monitor=None, series=None, level='error', tags=None,
         event['exception'] = {'values': _exception_values(exc_info, mechanism, handled)}
         event_id = _submit_event(event, {'exc_info': exc_info})
         if event_id is not None:
-            _mark_captured(exc_info[1], event_id)
+            _mark(exc_info[1], CAPTURED_ATTRIBUTE, event_id)
         return event_id
     except Exception as e:
         _log.warning('Cronitor could not capture an exception: %s', e)
@@ -145,12 +147,14 @@ def _submit_event(event, hint):
         return None
     before_send = cronitor.before_send
     if before_send is not None:
+        event_id = event['event_id']
         try:
             event = before_send(event, hint)
         except Exception as e:
             _log.warning('Cronitor before_send failed, sending the event unchanged: %s', e)
-        if event is None:
+        if not isinstance(event, dict):
             return None
+        event.setdefault('event_id', event_id)
     if ingest.submit_event(event):
         return event['event_id']
     return None
@@ -172,9 +176,9 @@ def is_sensitive(key):
     return any(word in key for word in SENSITIVE_KEYS)
 
 
-def _mark_captured(exc_value, event_id):
+def _mark(exc_value, attribute, value):
     try:
-        setattr(exc_value, CAPTURED_ATTRIBUTE, event_id)
+        setattr(exc_value, attribute, value)
     except Exception:
         pass
 

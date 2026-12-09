@@ -6,11 +6,13 @@ import sys
 import threading
 
 import cronitor
-from . import capture, scope
+from . import capture, ingest, scope
 
 _installed = set()
 _local = threading.local()
 INGEST_THREAD = 'cronitor-ingest'
+MAX_LOG_PARAMS = 20
+ignored_loggers = {'cronitor'}
 
 
 def install(django=None):
@@ -39,6 +41,16 @@ def _importable(name):
 
 def _ours():
     return threading.current_thread().name == INGEST_THREAD or getattr(_local, 'busy', False)
+
+
+def _ignored_logger(name):
+    return any(name == ignored or name.startswith(ignored + '.') for ignored in ignored_loggers)
+
+
+def _threshold(level):
+    if isinstance(level, str):
+        level = logging.getLevelName(level.upper())
+    return level if isinstance(level, int) else None
 
 
 # uncaught exceptions
@@ -89,15 +101,17 @@ def handle_record(record):
     """Send ERROR records as events and keep INFO records as breadcrumbs. Never raises."""
     try:
         name = capture._safe_str(record.name)
-        if name == 'cronitor' or name.startswith('cronitor.') or _ours():
+        if _ignored_logger(name) or _ours():
             return
     except Exception:
         return
     _local.busy = True
     try:
-        if cronitor.log_event_level is not None and record.levelno >= cronitor.log_event_level:
+        event_level = _threshold(cronitor.log_event_level)
+        breadcrumb_level = _threshold(cronitor.log_breadcrumb_level)
+        if event_level is not None and record.levelno >= event_level:
             _record_event(record)
-        if cronitor.log_breadcrumb_level is not None and record.levelno >= cronitor.log_breadcrumb_level:
+        if breadcrumb_level is not None and record.levelno >= breadcrumb_level:
             scope.add_breadcrumb(message=_formatted(record), category=name, level=_level(record.levelno),
                                  type='log')
     except Exception:
@@ -113,13 +127,20 @@ def _formatted(record):
         return capture._safe_str(record.msg)
 
 
+def _param(value):
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return value
+    text = value if isinstance(value, str) else capture._safe_repr(value)
+    return capture._truncate(text, capture.MAX_VALUE_LENGTH)
+
+
 def _record_event(record):
     params = record.args if isinstance(record.args, (tuple, list)) else ([record.args] if record.args else [])
     fields = {
         'logger': record.name,
         'logentry': {
             'message': capture._truncate(capture._safe_str(record.msg), capture.MAX_MESSAGE_LENGTH),
-            'params': [capture._safe_repr(p) if not isinstance(p, (str, int, float)) else p for p in params],
+            'params': [_param(p) for p in list(params)[:MAX_LOG_PARAMS]],
             'formatted': capture._truncate(_formatted(record), capture.MAX_MESSAGE_LENGTH),
         },
     }
@@ -146,7 +167,9 @@ def _install_httplib():
                 default = 443 if scheme == 'https' else 80
                 port = '' if self.port in (None, default) else ':%s' % self.port
                 full = '%s://%s%s%s' % (scheme, self.host, port, url)
-            self._cronitor_request = (method, full.split('?', 1)[0])
+            full = full.split('?', 1)[0]
+            if not _telemetry(full):
+                self._cronitor_request = (method, full)
         except Exception:
             pass
         return putrequest(self, method, url, *args, **kwargs)
@@ -162,6 +185,10 @@ def _install_httplib():
             except Exception:
                 pass
         return response
+
+    def _telemetry(url):
+        host = url.split('://', 1)[-1].split('/', 1)[0].rsplit('@', 1)[-1].split(':', 1)[0].lower()
+        return url.startswith(ingest.base_url()) or host == 'cronitor.io' or host.endswith('.cronitor.io')
 
     http.client.HTTPConnection.putrequest = patched_putrequest
     http.client.HTTPConnection.getresponse = patched_getresponse

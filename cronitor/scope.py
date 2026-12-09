@@ -1,16 +1,21 @@
 """User, tags, extra, contexts and breadcrumbs attached to every captured event.
 
-The process-wide scope applies everywhere. ``isolated()`` gives the current context
-(a request, a task) its own copy, so what it sets does not leak into other contexts.
+The main thread uses the process-wide scope. Every other thread starts with its own
+copy of it, without breadcrumbs, so what a thread sets does not leak into other threads.
+``isolated()`` gives the current context (a request, a task) its own copy in the same way.
 """
 import contextlib
 import contextvars
+import functools
+import logging
+import threading
 from collections import deque
 
 import cronitor
 from . import ingest
 
 MAX_BREADCRUMB_MESSAGE_LENGTH = 1000
+_log = logging.getLogger(__name__)
 
 
 class Scope(object):
@@ -60,38 +65,62 @@ def _max_breadcrumbs():
 
 def current():
     scope = _current.get()
-    return _global_scope if scope is None else scope
+    if scope is None:
+        if threading.current_thread() is threading.main_thread():
+            return _global_scope
+        scope = _fresh_copy(_global_scope)
+        _current.set(scope)
+    return scope
+
+
+def _fresh_copy(scope):
+    copied = scope.copy()
+    copied.breadcrumbs.clear()
+    return copied
+
+
+def _never_raises(func):
+    @functools.wraps(func)
+    def wrapper(*args, **kwargs):
+        try:
+            func(*args, **kwargs)
+        except Exception as e:
+            _log.warning('Cronitor %s() failed: %s', func.__name__, e)
+    return wrapper
 
 
 @contextlib.contextmanager
 def isolated():
     """Run the block with its own copy of the current scope and no breadcrumbs yet."""
-    isolated_scope = current().copy()
-    isolated_scope.breadcrumbs.clear()
-    token = _current.set(isolated_scope)
+    token = _current.set(_fresh_copy(current()))
     try:
         yield current()
     finally:
         _current.reset(token)
 
 
+@_never_raises
 def set_user(user):
     """``user`` is a dict such as ``{'id': ..., 'email': ..., 'username': ...}``, or None to clear it."""
     current().user = dict(user) if user else None
 
 
+@_never_raises
 def set_tag(key, value):
     current().tags[key] = value
 
 
+@_never_raises
 def set_extra(key, value):
     current().extra[key] = value
 
 
+@_never_raises
 def set_context(key, value):
     current().contexts[key] = value
 
 
+@_never_raises
 def add_breadcrumb(message=None, category=None, level='info', type='default', data=None, timestamp=None):
     crumb = {'timestamp': timestamp or ingest.format_timestamp(), 'type': type, 'level': level}
     if message is not None:

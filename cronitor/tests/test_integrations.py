@@ -114,6 +114,7 @@ class DjangoTests(CaptureTestCase):
 
 def checkout(request, order_id):
     from django.db import connection
+    request.POST.get('amount')
     with connection.cursor() as cursor:
         cursor.execute('SELECT 1')
     raise ValueError('declined')
