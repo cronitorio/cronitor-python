@@ -57,7 +57,7 @@ class _BodyRecorder(object):
             parsed = json.loads(raw) if self._content_type == 'application/json' else dict(parse_qsl(raw))
         except ValueError:
             return None
-        return web.scrubbed(parsed) if isinstance(parsed, dict) else parsed
+        return web.scrubbed(parsed)
 
 
 capture.hide_frames(CronitorASGIMiddleware.__call__)

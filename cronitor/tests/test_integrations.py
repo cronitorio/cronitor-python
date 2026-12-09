@@ -310,6 +310,28 @@ class ASGITests(CaptureTestCase):
         self.assertNotIn('user', event)
 
 
+    def test_json_body_that_is_a_list_is_scrubbed(self):
+        import asyncio
+        from cronitor.asgi import CronitorASGIMiddleware
+
+        async def app(asgi_scope, receive, send):
+            await receive()
+            raise ValueError('asgi boom')
+
+        async def receive():
+            return {'type': 'http.request', 'body': b'[{"username": "ada", "password": "hunter2"}, "4242424242424242"]'}
+
+        async def send(message):
+            pass
+
+        asgi_scope = {'type': 'http', 'method': 'POST', 'scheme': 'http', 'path': '/users', 'query_string': b'',
+                      'server': ('shop.test', 80), 'headers': [(b'content-type', b'application/json')]}
+        with self.assertRaises(ValueError):
+            asyncio.run(CronitorASGIMiddleware(app)(asgi_scope, receive, send))
+        self.assertEqual(self.only_event()['request']['data'],
+                         [{'username': 'ada', 'password': '[Filtered]'}, '[Filtered]'])
+
+
 @unittest.skipUnless(HAS_FLASK, 'flask is not installed')
 class FlaskTests(CaptureTestCase):
 
@@ -340,6 +362,28 @@ class FlaskTests(CaptureTestCase):
         for header in ('Authorization', 'X-Forwarded-For'):
             self.assertEqual(event['request']['headers'][header], '[Filtered]')
         self.assertNotIn('user', event)
+
+
+    def test_json_body_that_is_a_list_is_scrubbed(self):
+        import flask
+        from cronitor import flask as flask_integration
+
+        app = flask.Flask('shop')
+
+        @app.post('/users')
+        def create_users():
+            flask.request.get_json()
+            raise ValueError('rejected')
+
+        with patch.object(flask.Flask, 'wsgi_app', flask.Flask.wsgi_app):
+            flask_integration.install()
+            try:
+                app.test_client().post('/users', json=[{'username': 'ada', 'password': 'hunter2'}, '4242424242424242'])
+            finally:
+                flask.request_started.disconnect(flask_integration._on_request_started)
+                flask.got_request_exception.disconnect(flask_integration._on_exception)
+        self.assertEqual(self.only_event()['request']['data'],
+                         [{'password': '[Filtered]', 'username': 'ada'}, '[Filtered]'])
 
 
 @unittest.skipUnless(HAS_FLASK, 'flask is not installed')

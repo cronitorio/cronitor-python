@@ -72,9 +72,7 @@ def _parsed_body(request):
         return web.scrubbed(form.to_dict())
     cached = getattr(request, '_cached_json', (Ellipsis, Ellipsis))
     parsed = next((value for value in cached if value is not Ellipsis), None)
-    if isinstance(parsed, dict):
-        return web.scrubbed(parsed)
-    return parsed
+    return web.scrubbed(parsed)
 
 
 def _login_user():
