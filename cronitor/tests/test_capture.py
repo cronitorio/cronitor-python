@@ -1,4 +1,8 @@
 import builtins
+import collections
+import datetime
+import decimal
+import enum
 import json
 import logging
 import os
@@ -176,6 +180,55 @@ class CaptureExceptionTests(CaptureTestCase):
         text = json.dumps(frame_vars)
         for secret in ('token', '-pw', 'meta-', 'pair-key', '203.0.113.9', '198.51.100.7'):
             self.assertNotIn(secret, text)
+
+    def test_repr_is_only_called_on_plain_data_and_other_objects_are_named_by_type(self):
+        cronitor.include_local_variables = True
+        calls = []
+
+        class LazyRows(object):
+            """Stands in for a QuerySet: looking at it in any way would run a query."""
+
+            def __repr__(self):
+                calls.append('repr')
+                return '<LazyRows [row with secret]>'
+
+            def __str__(self):
+                calls.append('str')
+                return 'rows'
+
+            def __iter__(self):
+                calls.append('iter')
+                return iter(['row with secret'])
+
+            def __len__(self):
+                calls.append('len')
+                return 1
+
+        class Color(enum.Enum):
+            RED = 1
+
+        def work():
+            rows = LazyRows()
+            nested = {'rows': [LazyRows()], 'when': datetime.date(2026, 12, 9)}
+            ordered = collections.OrderedDict(a=1)
+            price = decimal.Decimal('9.99')
+            color = Color.RED
+            error = KeyError('k')
+            function, cls, module = len, LazyRows, json
+            raise ValueError('boom')
+        try:
+            work()
+        except ValueError as e:
+            cronitor.capture_exception(e)
+        frame_vars = self.only_event()['exception']['values'][0]['stacktrace']['frames'][-1]['vars']
+        marker = '<%s.LazyRows>' % __name__
+        self.assertEqual(calls, [])
+        self.assertEqual(frame_vars, {
+            'rows': marker, 'nested': "{'rows': [%s], 'when': datetime.date(2026, 12, 9)}" % marker,
+            'ordered': "{'a': 1}", 'price': "Decimal('9.99')", 'color': '<Color.RED>', 'error': '<KeyError>',
+            'function': '<function len>', 'cls': "<class '%s.LazyRows'>" % __name__, 'module': "<module 'json'>",
+            'LazyRows': "<class '%s.LazyRows'>" % __name__, 'Color': "<class '%s.Color'>" % __name__,
+        })
 
     def test_client_addresses_in_locals_are_kept_with_send_default_pii(self):
         cronitor.include_local_variables = True

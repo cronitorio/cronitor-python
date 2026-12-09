@@ -4,18 +4,23 @@ Events are bound to a monitor and a run with the reserved tags
 ``cronitor.monitor`` and ``cronitor.series``. Inside ``@cronitor.job`` both are
 filled in automatically.
 """
+import collections
 import contextvars
+import datetime
+import decimal
+import enum
+import itertools
 import linecache
 import logging
 import os
 import platform
 import random
 import re
-import reprlib
 import socket
 import sys
 import sysconfig
 import traceback
+import types
 import uuid
 from collections import namedtuple
 
@@ -368,9 +373,14 @@ def _frame(frame, lineno):
 
 MAX_VAR_ITEMS = 10
 MAX_VAR_DEPTH = 3
-# a local of one of these packages holds a request, a response or a connection
-_WEB_PACKAGES = frozenset(('django', 'rest_framework', 'flask', 'werkzeug', 'starlette', 'fastapi', 'uvicorn',
-                           'gunicorn', 'hypercorn', 'daphne', 'asgiref', 'wsgiref', 'aiohttp', 'tornado'))
+# The only types repr() is called on: it cannot run code of the application for them. For anything
+# else repr() can be slow, raise, or do work: a lazy Django QuerySet runs its SQL query.
+_PLAIN_TYPES = frozenset((type(None), bool, int, float, complex, range, datetime.datetime, datetime.date,
+                          datetime.time, datetime.timedelta, decimal.Decimal, uuid.UUID))
+_DICT_TYPES = (dict, collections.OrderedDict, collections.defaultdict)
+_SEQUENCE_BRACKETS = {list: ('[', ']'), tuple: ('(', ')'), set: ('{', '}'), frozenset: ('frozenset({', '})'),
+                      collections.deque: ('deque([', '])')}
+_FUNCTION_TYPES = (types.FunctionType, types.BuiltinFunctionType, types.MethodType)
 _CLIENT_ADDRESS_KEYS = frozenset(('remote_addr', 'client_ip', 'ip_address'))
 _CREDENTIALS = re.compile(r'\b(?:bearer|basic)\s+[A-Za-z0-9._~+/=-]{8,}', re.IGNORECASE)
 _SENSITIVE_PAIR = re.compile(
@@ -392,8 +402,9 @@ def _frame_vars(frame):
 def _var_text(key, value, depth):
     """A short text for a local variable, or for the item stored under ``key`` inside one.
 
-    The value of a sensitive key is filtered at any depth, as in request data. A WSGI environ, an
-    ASGI scope and the request objects of the web frameworks are never serialized.
+    The value of a sensitive key is filtered at any depth, as in request data. A WSGI environ and an
+    ASGI scope are never serialized. Only plain data is written like ``repr``; every other object,
+    a request or a lazy QuerySet for example, is named by its type and never looked into.
     """
     if key is not None and _sensitive_key(key):
         return FILTERED
@@ -405,27 +416,50 @@ def _var_text(key, value, depth):
     marker = _request_marker(value)
     if marker is not None:
         return marker
-    if kind is dict:
+    if kind in _DICT_TYPES:
         if depth >= MAX_VAR_DEPTH:
             return '{...}'
         items = ['%s: %s' % (_var_text(None, name, depth + 1), _var_text(name, item, depth + 1))
-                 for name, item in list(value.items())[:MAX_VAR_ITEMS]]
+                 for name, item in itertools.islice(value.items(), MAX_VAR_ITEMS)]
         return '{%s}' % _joined(items, len(value))
     if kind in _SEQUENCE_BRACKETS:
         opening, closing = _SEQUENCE_BRACKETS[kind]
         if depth >= MAX_VAR_DEPTH:
             return '%s...%s' % (opening, closing)
-        members = list(value)[:MAX_VAR_ITEMS]
+        members = list(itertools.islice(value, MAX_VAR_ITEMS))
         if kind in (list, tuple) and len(value) == 2 and _sensitive_key(members[0]):
             # a (name, value) pair, as in a list of headers
             items = [_var_text(None, members[0], depth + 1), FILTERED]
         else:
             items = [_var_text(None, item, depth + 1) for item in members]
         return '%s%s%s' % (opening, _joined(items, len(value)), closing)
-    return _leaf(_var_repr.repr(value))
+    if kind in _PLAIN_TYPES:
+        return _leaf(repr(value))
+    return _type_text(value)
 
 
-_SEQUENCE_BRACKETS = {list: ('[', ']'), tuple: ('(', ')'), set: ('{', '}'), frozenset: ('frozenset({', '})')}
+def _type_text(value):
+    """What ``value`` is, without calling its ``repr``, ``str``, ``len`` or iterating it.
+
+    Only ``type(value)`` is looked at: ``isinstance`` reads ``value.__class__``, which a lazy
+    proxy such as Django's ``request.user`` answers by loading the object behind it.
+    """
+    kind = type(value)
+    if issubclass(kind, type):
+        return "<class '%s'>" % _qualified_name(value)
+    if kind in _FUNCTION_TYPES:
+        return '<function %s>' % _safe_str(getattr(value, '__qualname__', kind.__name__))
+    if kind is types.ModuleType:
+        return "<module '%s'>" % _safe_str(getattr(value, '__name__', '?'))
+    if issubclass(kind, enum.Enum):
+        return '<%s.%s>' % (kind.__name__, _safe_str(value.name))
+    return '<%s>' % _qualified_name(kind)
+
+
+def _qualified_name(cls):
+    module = _type_module(cls)
+    name = _safe_str(getattr(cls, '__name__', '?'))
+    return '%s.%s' % (module, name) if isinstance(module, str) and module else name
 
 
 def _leaf(text, cut=False):
@@ -439,9 +473,9 @@ def _joined(items, total):
 
 
 def _sensitive_key(key):
-    if isinstance(key, bytes):
+    if type(key) is bytes:
         key = key.decode('latin-1')
-    if not isinstance(key, str):
+    if type(key) is not str:
         return False
     name = key.lower().replace('-', '_')
     if name.startswith('http_'):
@@ -455,18 +489,11 @@ def _sensitive_key(key):
 
 
 def _request_marker(value):
-    try:
-        if isinstance(value, dict):
-            if 'wsgi.input' in value or 'wsgi.version' in value:
-                return '<WSGI environ>'
-            if value.get('type') in ('http', 'websocket', 'lifespan') and ('asgi' in value or 'headers' in value):
-                return '<ASGI scope>'
-            return None
-        module = _safe_str(getattr(type(value), '__module__', ''))
-        if module.split('.', 1)[0] in _WEB_PACKAGES:
-            return '<%s.%s>' % (module, type(value).__name__)
-    except Exception:
-        pass
+    if type(value) is dict:
+        if 'wsgi.input' in value or 'wsgi.version' in value:
+            return '<WSGI environ>'
+        if value.get('type') in ('http', 'websocket', 'lifespan') and ('asgi' in value or 'headers' in value):
+            return '<ASGI scope>'
     return None
 
 
@@ -475,12 +502,6 @@ def scrub_text(text):
     ``"name": "value"`` pairs replaced, for strings that hold a raw header, query string or body."""
     text = _CREDENTIALS.sub(FILTERED, text)
     return _SENSITIVE_PAIR.sub(lambda match: match.group(1) + FILTERED, text)
-
-
-_var_repr = reprlib.Repr()
-_var_repr.maxlevel = 3
-_var_repr.maxstring = _var_repr.maxother = MAX_VAR_LENGTH
-_var_repr.maxlist = _var_repr.maxtuple = _var_repr.maxdict = _var_repr.maxset = 10
 
 
 def _is_card_number(text):

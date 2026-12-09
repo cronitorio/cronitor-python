@@ -139,6 +139,32 @@ class DjangoTests(CaptureTestCase):
         self.assertEqual(event['breadcrumbs']['values'][-1]['category'], 'query')
 
 
+    def test_lazy_queryset_in_a_local_is_not_evaluated_by_the_capture(self):
+        from django.contrib.auth.models import User
+        from django.utils.functional import SimpleLazyObject
+        cronitor.include_local_variables = True
+
+        loaded = []
+
+        def view():
+            users = User.objects.filter(is_active=True)      # lazy: the app never runs this query
+            user = SimpleLazyObject(lambda: loaded.append('user') or 'ada')     # like request.user
+            pair = [user, users]
+            try:
+                raise ValueError('boom')
+            except ValueError as e:
+                cronitor.capture_exception(e)
+            return users
+
+        users = view()
+        self.assertIsNone(users._result_cache)
+        self.assertEqual(loaded, [])
+        frame_vars = self.only_event()['exception']['values'][0]['stacktrace']['frames'][-1]['vars']
+        self.assertEqual(frame_vars['users'], '<django.db.models.query.QuerySet>')
+        self.assertEqual(frame_vars['user'], '<django.utils.functional.SimpleLazyObject>')
+        self.assertEqual(frame_vars['pair'], '[<django.utils.functional.SimpleLazyObject>, '
+                                             '<django.db.models.query.QuerySet>]')
+
     def test_file_response_is_still_handed_to_the_servers_file_wrapper(self):
         from django.core.handlers.wsgi import WSGIHandler
 
