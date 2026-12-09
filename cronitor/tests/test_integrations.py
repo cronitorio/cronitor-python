@@ -220,6 +220,38 @@ class FlaskTests(CaptureTestCase):
         self.assertNotIn('user', event)
 
 
+@unittest.skipUnless(HAS_FLASK, 'flask is not installed')
+class NestedMiddlewareTests(CaptureTestCase):
+
+    def test_raw_wsgi_middleware_around_flask_keeps_the_flask_transaction_and_cookies(self):
+        import flask
+        from cronitor import flask as flask_integration
+        from cronitor.wsgi import CronitorWSGIMiddleware
+
+        app = flask.Flask('shop')
+
+        @app.get('/orders/<int:order_id>')
+        def show_order(order_id):
+            raise ValueError('boom')
+
+        with patch.object(flask.Flask, 'wsgi_app', flask.Flask.wsgi_app), \
+                patch.object(cronitor, 'send_default_pii', True):
+            flask_integration.install()
+            try:
+                CronitorWSGIMiddleware(app.wsgi_app)(
+                    {'REQUEST_METHOD': 'GET', 'PATH_INFO': '/orders/42', 'SERVER_NAME': 'localhost',
+                     'SERVER_PORT': '80', 'HTTP_COOKIE': 'session=abc', 'wsgi.url_scheme': 'http'},
+                    lambda status, headers: None)
+            except ValueError:
+                pass
+            finally:
+                flask.request_started.disconnect(flask_integration._on_request_started)
+                flask.got_request_exception.disconnect(flask_integration._on_exception)
+        event = self.only_event()
+        self.assertEqual(event['transaction'], 'show_order')
+        self.assertEqual(event['request']['cookies'], {'session': '[Filtered]'})
+
+
 @unittest.skipUnless(HAS_FASTAPI, 'fastapi or httpx is not installed')
 class FastAPITests(CaptureTestCase):
 

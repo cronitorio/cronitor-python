@@ -22,7 +22,7 @@ class CronitorASGIMiddleware(object):
         body = _BodyRecorder(receive, asgi_scope)
         root_path = asgi_scope.get('root_path', '')
         with scope.isolated() as request_scope:
-            request_scope.processors.append(
+            (request_scope.fallbacks if self.raw else request_scope.processors).append(
                 lambda event: add_request(event, asgi_scope, self.transaction, body, root_path, self.raw))
             try:
                 return await self.app(asgi_scope, body.receive, send)

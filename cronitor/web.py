@@ -96,8 +96,7 @@ _ID_SEGMENT = re.compile(
     r'^(?:\d+'
     r'|[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}'
     r'|(?=[0-9a-fA-F]*\d)[0-9a-fA-F]{16,}'
-    r'|[A-Z0-9]{26}'
-    r'|(?=[A-Za-z0-9_-]*\d)(?=[A-Za-z0-9_-]*[A-Za-z])[A-Za-z0-9_-]{20,})$')
+    r'|(?=[A-Za-z0-9]*\d)(?=[A-Za-z0-9]*[A-Za-z])[A-Za-z0-9]{20,})$')
 
 
 def normalized_path(path):

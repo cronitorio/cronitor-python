@@ -11,7 +11,8 @@ class CronitorWSGIMiddleware(object):
 
     def __call__(self, environ, start_response):
         request_scope = scope.fresh()
-        request_scope.processors.append(lambda event: _add_request(event, environ, self.raw))
+        (request_scope.fallbacks if self.raw else request_scope.processors).append(
+            lambda event: _add_request(event, environ, self.raw))
         with scope.use(request_scope):
             try:
                 result = self.app(environ, start_response)
@@ -87,7 +88,8 @@ def _header_pairs(environ):
 def _add_request(event, environ, raw=True):
     try:
         if raw:
-            event.setdefault('transaction', web.normalized_path(environ.get('PATH_INFO', '/')))
+            event.setdefault('transaction', web.normalized_path(
+                environ.get('SCRIPT_NAME', '') + environ.get('PATH_INFO', '/')))
         event.setdefault('request', web.request(
             request_url(environ), environ.get('REQUEST_METHOD'), environ.get('QUERY_STRING', ''),
             _header_pairs(environ), None if raw else environ.get('HTTP_COOKIE'), environ.get('REMOTE_ADDR'),

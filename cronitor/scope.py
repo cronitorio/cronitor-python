@@ -26,6 +26,7 @@ class Scope(object):
         self.contexts = {}
         self.breadcrumbs = deque()
         self.processors = []
+        self.fallbacks = []
 
     def copy(self):
         scope = Scope()
@@ -35,6 +36,7 @@ class Scope(object):
         scope.contexts = dict(self.contexts)
         scope.breadcrumbs = deque(self.breadcrumbs)
         scope.processors = list(self.processors)
+        scope.fallbacks = list(self.fallbacks)
         return scope
 
     def apply(self, event):
@@ -49,6 +51,8 @@ class Scope(object):
             event['breadcrumbs'] = {'values': list(self.breadcrumbs)}
         for processor in self.processors:
             processor(event)
+        for fallback in self.fallbacks:
+            fallback(event)
         return event
 
 
