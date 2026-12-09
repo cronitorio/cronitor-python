@@ -1,3 +1,4 @@
+import contextlib
 import importlib.util
 import io
 import json
@@ -14,6 +15,21 @@ from cronitor.tests.test_capture import CaptureTestCase
 HAS_DJANGO = importlib.util.find_spec('django') is not None
 HAS_FLASK = importlib.util.find_spec('flask') is not None
 HAS_FASTAPI = importlib.util.find_spec('fastapi') is not None and importlib.util.find_spec('httpx') is not None
+
+
+@contextlib.contextmanager
+def flask_integration_installed():
+    """Install the Flask integration for the block, then put Flask back as it was."""
+    import flask
+    from cronitor import flask as flask_integration
+    with patch.object(flask.Flask, 'wsgi_app', flask.Flask.wsgi_app), \
+            patch.object(flask.Flask, '__call__', flask.Flask.__call__):
+        flask_integration.install()
+        try:
+            yield
+        finally:
+            flask.request_started.disconnect(flask_integration._on_request_started)
+            flask.got_request_exception.disconnect(flask_integration._on_exception)
 
 
 class UncaughtExceptionTests(CaptureTestCase):
@@ -236,16 +252,11 @@ class RequestSecretsInLocalsTests(CaptureTestCase):
             body = flask.request.get_json()
             raise ValueError('flask boom')
 
-        with patch.object(flask.Flask, 'wsgi_app', flask.Flask.wsgi_app):
-            flask_integration.install()
-            try:
-                app.test_client().post(
-                    '/login?token=abc123', json={'username': 'ada', 'password': 'hunter2'},
-                    headers={'Authorization': 'Bearer secret-token', 'Cookie': 'sessionid=abc123', 'X-Api-Key': 'key-1'},
-                    environ_base={'REMOTE_ADDR': '203.0.113.9'})
-            finally:
-                flask.request_started.disconnect(flask_integration._on_request_started)
-                flask.got_request_exception.disconnect(flask_integration._on_exception)
+        with flask_integration_installed():
+            app.test_client().post(
+                '/login?token=abc123', json={'username': 'ada', 'password': 'hunter2'},
+                headers={'Authorization': 'Bearer secret-token', 'Cookie': 'sessionid=abc123', 'X-Api-Key': 'key-1'},
+                environ_base={'REMOTE_ADDR': '203.0.113.9'})
         event = self.only_event()
         self.assertEqual(event['request']['query_string'], 'token=abc123')
         event['request']['query_string'] = ''
@@ -346,14 +357,9 @@ class FlaskTests(CaptureTestCase):
             flask.request.form.get('amount')
             raise ValueError('declined')
 
-        with patch.object(flask.Flask, 'wsgi_app', flask.Flask.wsgi_app):
-            flask_integration.install()
-            try:
-                app.test_client().post('/orders/123/checkout', data={'amount': '5', 'password': 'pw'},
-                                       headers={'Authorization': 'Bearer secret', 'X-Forwarded-For': '203.0.113.9'})
-            finally:
-                flask.request_started.disconnect(flask_integration._on_request_started)
-                flask.got_request_exception.disconnect(flask_integration._on_exception)
+        with flask_integration_installed():
+            app.test_client().post('/orders/123/checkout', data={'amount': '5', 'password': 'pw'},
+                                   headers={'Authorization': 'Bearer secret', 'X-Forwarded-For': '203.0.113.9'})
         event = self.only_event()
         self.assertEqual(event['exception']['values'][-1]['mechanism'], {'type': 'flask', 'handled': False})
         self.assertEqual(event['transaction'], 'checkout')
@@ -363,6 +369,39 @@ class FlaskTests(CaptureTestCase):
             self.assertEqual(event['request']['headers'][header], '[Filtered]')
         self.assertNotIn('user', event)
 
+
+    def test_app_whose_wsgi_app_was_wrapped_before_install_still_gets_a_scope_per_request(self):
+        import flask
+        from werkzeug.middleware.proxy_fix import ProxyFix
+
+        def forget():
+            cronitor.scope._global_scope.tags.clear()
+            cronitor.scope._global_scope.user = None
+        self.addCleanup(forget)
+
+        app = flask.Flask('shop')
+
+        @app.get('/orders/<int:order_id>')
+        def show_order(order_id):
+            cronitor.set_tag('order', str(order_id))
+            cronitor.set_user({'id': 'user-%d' % order_id})
+            raise ValueError('boom')
+
+        @app.get('/other')
+        def other():
+            raise KeyError('other')
+
+        app.wsgi_app = ProxyFix(app.wsgi_app)     # the documented way to add middleware, done before init()
+        with flask_integration_installed():
+            client = app.test_client()
+            client.get('/orders/42')
+            client.get('/other')
+        first, second = self.flushed_events()
+        self.assertEqual((first['transaction'], first['request']['url']), ('show_order', 'http://localhost/orders/42'))
+        self.assertEqual((first['tags'], first['user']), ({'order': '42'}, {'id': 'user-42'}))
+        self.assertEqual((second['transaction'], second['request']['url']), ('other', 'http://localhost/other'))
+        self.assertEqual(second['tags'], {})
+        self.assertNotIn('user', second)
 
     def test_json_body_that_is_a_list_is_scrubbed(self):
         import flask
@@ -375,13 +414,8 @@ class FlaskTests(CaptureTestCase):
             flask.request.get_json()
             raise ValueError('rejected')
 
-        with patch.object(flask.Flask, 'wsgi_app', flask.Flask.wsgi_app):
-            flask_integration.install()
-            try:
-                app.test_client().post('/users', json=[{'username': 'ada', 'password': 'hunter2'}, '4242424242424242'])
-            finally:
-                flask.request_started.disconnect(flask_integration._on_request_started)
-                flask.got_request_exception.disconnect(flask_integration._on_exception)
+        with flask_integration_installed():
+            app.test_client().post('/users', json=[{'username': 'ada', 'password': 'hunter2'}, '4242424242424242'])
         self.assertEqual(self.only_event()['request']['data'],
                          [{'password': '[Filtered]', 'username': 'ada'}, '[Filtered]'])
 
@@ -400,9 +434,7 @@ class NestedMiddlewareTests(CaptureTestCase):
         def show_order(order_id):
             raise ValueError('boom')
 
-        with patch.object(flask.Flask, 'wsgi_app', flask.Flask.wsgi_app), \
-                patch.object(cronitor, 'send_default_pii', True):
-            flask_integration.install()
+        with flask_integration_installed(), patch.object(cronitor, 'send_default_pii', True):
             try:
                 CronitorWSGIMiddleware(app.wsgi_app)(
                     {'REQUEST_METHOD': 'GET', 'PATH_INFO': '/orders/42', 'SERVER_NAME': 'localhost',
@@ -410,9 +442,6 @@ class NestedMiddlewareTests(CaptureTestCase):
                     lambda status, headers: None)
             except ValueError:
                 pass
-            finally:
-                flask.request_started.disconnect(flask_integration._on_request_started)
-                flask.got_request_exception.disconnect(flask_integration._on_exception)
         event = self.only_event()
         self.assertEqual(event['transaction'], 'show_order')
         self.assertEqual(event['request']['cookies'], {'session': '[Filtered]'})

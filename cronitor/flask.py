@@ -1,6 +1,7 @@
 """Flask integration, installed by ``cronitor.init()`` when Flask is importable.
 
-Requests run through the WSGI middleware. An exception Flask turns into a 500 is sent
+Requests run through the WSGI middleware, also for an app whose ``wsgi_app`` was wrapped in
+other middleware before ``init()``. An exception Flask turns into a 500 is sent
 as unhandled with the endpoint name as the transaction, and the form or JSON body when
 the app has already parsed it.
 """
@@ -17,21 +18,30 @@ _in_request = contextvars.ContextVar('cronitor_flask_request', default=False)
 def install():
     import flask
 
-    flask_wsgi_app = flask.Flask.wsgi_app
-
-    def wsgi_app(self, environ, start_response):
-        app = functools.partial(_call_app, flask_wsgi_app, self)
-        return CronitorWSGIMiddleware(app, mechanism='flask')(environ, start_response)
-    flask.Flask.wsgi_app = wsgi_app
-    capture.hide_frames(wsgi_app)
+    # Flask.__call__ is what a server calls, also when app.wsgi_app was replaced by middleware
+    # (app.wsgi_app = ProxyFix(app.wsgi_app)) before init(). Flask.wsgi_app is what middleware
+    # that was handed app.wsgi_app calls. Whichever runs first for a request opens its scope.
+    for entry in ('__call__', 'wsgi_app'):
+        setattr(flask.Flask, entry, _scoped(getattr(flask.Flask, entry)))
     flask.request_started.connect(_on_request_started, weak=False)
     flask.got_request_exception.connect(_on_exception, weak=False)
 
 
-def _call_app(flask_wsgi_app, app, environ, start_response):
+def _scoped(entry):
+    @functools.wraps(entry)
+    def scoped(self, environ, start_response):
+        if _in_request.get():
+            return entry(self, environ, start_response)
+        app = functools.partial(_call_app, entry, self)
+        return CronitorWSGIMiddleware(app, mechanism='flask')(environ, start_response)
+    capture.hide_frames(scoped)
+    return scoped
+
+
+def _call_app(entry, app, environ, start_response):
     token = _in_request.set(True)
     try:
-        return flask_wsgi_app(app, environ, start_response)
+        return entry(app, environ, start_response)
     finally:
         _in_request.reset(token)
 
