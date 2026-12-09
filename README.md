@@ -554,14 +554,16 @@ Fork, then clone the repo:
 
 Set up your machine:
 
-    pip install -r requirements
-    pip install pytest
+    pip install -r requirements.txt -r requirements-dev.txt
+    pip install -r requirements-frameworks.txt   # optional: Django, Flask, FastAPI and Celery, for the integration tests
 
 Make sure the tests pass:
 
     pytest
 
-**Optional:** Run integration tests against the real Cronitor API:
+The default run never leaves your machine: `conftest.py` fails any test that connects to a host other than loopback, and tests that need an HTTP server start one on `127.0.0.1`.
+
+**Optional:** Run the tests marked `live` against the real Cronitor API. Without the variable they are skipped, and the summary says so:
 
     export CRONITOR_TEST_API_KEY=your_api_key_here
     pytest cronitor/tests/test_integration.py -v

@@ -2,10 +2,11 @@ import os
 import unittest
 from unittest.mock import patch, ANY, call
 from unittest.mock import MagicMock
-import cronitor
-import pytest
+from urllib.parse import parse_qs, urlsplit
 
-# a reserved monitorkey for running integration tests against cronitor.link
+import cronitor
+from cronitor.tests.local_server import LocalServer
+
 FAKE_KEY = 'd3x0c1'
 FAKE_API_KEY = 'ping-api-key'
 
@@ -15,14 +16,20 @@ class MonitorPingTests(unittest.TestCase):
         cronitor.api_key = FAKE_API_KEY
 
     def test_endpoints(self):
-        monitor = cronitor.Monitor(key=FAKE_KEY)
+        # a real HTTP round trip for every state, against a server on this machine
+        with LocalServer() as server, patch.object(cronitor, 'ingest_url', server.url):
+            monitor = cronitor.Monitor(key=FAKE_KEY)
 
-        self.assertTrue(monitor.ping())
+            self.assertTrue(monitor.ping())
 
-        states = ['run', 'complete', 'fail', 'ok']
-        for state in states:
-            self.assertTrue(monitor.ping(state=state))
+            states = ['run', 'complete', 'fail', 'ok']
+            for state in states:
+                self.assertTrue(monitor.ping(state=state))
 
+        urls = [urlsplit(request.path) for request in server.requests]
+        self.assertEqual([url.path for url in urls], ['/p/%s/%s' % (FAKE_API_KEY, FAKE_KEY)] * 5)
+        self.assertEqual([parse_qs(url.query).get('state') for url in urls], [None] + [[state] for state in states])
+        self.assertEqual({request.method for request in server.requests}, {'GET'})
 
     @patch('cronitor.Monitor._req.get')
     def test_with_all_params(self, ping):

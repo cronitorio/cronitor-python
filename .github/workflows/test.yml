@@ -87,12 +87,7 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt -r requirements-dev.txt -r requirements-frameworks.txt
       - name: Run tests in random order
-        # test_00 depends on running within a second of `import cronitor`, so it runs on its own first.
-        # (--ignore, not --deselect: importing test_00 without running it first makes the SDK's sync
-        # thread send its fake monitor to the live API.)
-        run: |
-          pytest -p no:randomly cronitor/tests/test_00.py
-          pytest -p randomly --ignore cronitor/tests/test_00.py
+        run: pytest -p randomly
 
   minimum-python:
     name: test (py${{ matrix.python-version }}, setup.py dependencies)
