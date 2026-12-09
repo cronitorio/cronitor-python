@@ -19,6 +19,8 @@ In this guide:
 pip install cronitor
 ```
 
+Requires Python 3.8 or newer.
+
 ## Monitoring Background Jobs
 
 #### Celery Auto-Discover
@@ -167,6 +169,8 @@ After `init()`:
 - When Flask is importable, the same happens for every Flask app, with the endpoint name as the transaction (for example `checkout`) and the form or JSON body the app has already parsed. An app whose `wsgi_app` you wrapped in middleware such as `ProxyFix` is covered too, whether you wrapped it before or after `init()`. Flask older than 2.3 needs the `blinker` package; without it the Flask integration is not installed and a warning is logged.
 - When Starlette or FastAPI is importable, every app runs in its own scope and an exception that escapes a route is sent as unhandled with the request, the JSON or form body the app read (up to 10 KB), and the route path as the transaction, for example `/orders/{order_id}`.
 - Celery tasks (with `cronitor.celery.initialize(app)`) each run in their own scope with the task name as the transaction.
+
+The integrations are tested with Django 4.2 and newer, Flask 2.2 and newer, FastAPI 0.100 (Starlette 0.27) and newer, and Celery 5.3 and newer.
 
 For any other WSGI or ASGI framework, wrap the app yourself:
 
