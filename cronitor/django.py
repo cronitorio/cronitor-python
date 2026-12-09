@@ -26,9 +26,7 @@ def install():
         request_scope.processors.append(_processor(request))
         with scope.use(request_scope):
             response = get_response(self, request)
-        if getattr(response, 'streaming', False) and not getattr(response, 'is_async', False) \
-                and not _is_file(response):
-            response.streaming_content = _scoped_stream(response.streaming_content, request_scope)
+        _scope_stream(response, request_scope)
         return response
     BaseHandler.get_response = patched_get_response
 
@@ -37,7 +35,9 @@ def install():
         async def patched_get_response_async(self, request):
             with scope.isolated() as request_scope:
                 request_scope.processors.append(_processor(request))
-                return await get_response_async(self, request)
+                response = await get_response_async(self, request)
+            _scope_stream(response, request_scope)
+            return response
         BaseHandler.get_response_async = patched_get_response_async
 
     got_request_exception.connect(_on_request_exception, weak=False, dispatch_uid='cronitor')
@@ -61,6 +61,18 @@ def _is_file(response):
     return getattr(response, 'file_to_stream', None) is not None
 
 
+def _scope_stream(response, request_scope):
+    """Send the body of a streaming response in the request's scope, and capture what it raises.
+
+    The body is produced after get_response() has returned: under WSGI by the server, under ASGI
+    by the handler, which reads a sync iterator in a worker thread.
+    """
+    if not getattr(response, 'streaming', False) or _is_file(response):
+        return
+    wrap = _scoped_async_stream if getattr(response, 'is_async', False) else _scoped_stream
+    response.streaming_content = wrap(response.streaming_content, request_scope)
+
+
 def _scoped_stream(content, request_scope):
     iterator = iter(content)
     while True:
@@ -75,7 +87,21 @@ def _scoped_stream(content, request_scope):
         yield chunk
 
 
-capture.hide_frames(_scoped_stream)
+async def _scoped_async_stream(content, request_scope):
+    iterator = content.__aiter__()
+    while True:
+        with scope.use(request_scope):
+            try:
+                chunk = await iterator.__anext__()
+            except StopAsyncIteration:
+                return
+            except Exception as e:
+                capture._capture_exception(e, mechanism='django', handled=False)
+                raise
+        yield chunk
+
+
+capture.hide_frames(_scoped_stream, _scoped_async_stream)
 
 
 def _on_request_exception(sender, request=None, **kwargs):

@@ -249,6 +249,60 @@ class DjangoTests(CaptureTestCase):
         self.assertEqual(frame_vars['pair'], '[<django.utils.functional.SimpleLazyObject>, '
                                              '<django.db.models.query.QuerySet>]')
 
+    def call_asgi(self, path):
+        """One GET through Django's real ASGI handler, as uvicorn or daphne would make it."""
+        import asyncio
+        from django.core.handlers.asgi import ASGIHandler
+
+        async def request():
+            sent, body_read = [], []
+
+            async def receive():
+                if not body_read:
+                    body_read.append(True)
+                    return {'type': 'http.request', 'body': b'', 'more_body': False}
+                await asyncio.sleep(3600)       # the client stays connected
+
+            async def send(message):
+                sent.append(message)
+
+            asgi_scope = {'type': 'http', 'asgi': {'version': '3.0'}, 'http_version': '1.1', 'method': 'GET',
+                          'scheme': 'http', 'path': path, 'raw_path': path.encode(), 'query_string': b'', 'root_path': '',
+                          'headers': [(b'host', b'testserver')], 'server': ('testserver', 80),
+                          'client': ('203.0.113.9', 5000)}
+            await ASGIHandler()(asgi_scope, receive, send)
+            return sent
+        return asyncio.run(request())
+
+    def assert_unhandled_django_event(self, transaction, url):
+        event = self.only_event()
+        self.assertEqual(event['exception']['values'][-1]['mechanism'], {'type': 'django', 'handled': False})
+        self.assertEqual((event.get('transaction'), event['request']['url']), (transaction, url))
+        self.assertEqual(event['tags'], {'view': transaction})
+        return event
+
+    def test_async_view_exception_under_asgi_is_unhandled_with_request(self):
+        with django_integration_installed():
+            sent = self.call_asgi('/async/7')
+        self.assertEqual(sent[0]['status'], 500)
+        self.assert_unhandled_django_event('/async/{item_id}', 'http://testserver/async/7')
+        cronitor.capture_message('after the request')
+        self.assertEqual(self.flushed_events()[-1]['tags'], {})
+
+    def test_error_in_a_sync_streaming_response_under_asgi_is_unhandled_with_request(self):
+        import warnings
+        with django_integration_installed(), warnings.catch_warnings():
+            warnings.simplefilter('ignore')       # Django warns that a sync iterator is served asynchronously
+            with self.assertRaises(ValueError):
+                self.call_asgi('/stream')
+        self.assert_unhandled_django_event('/stream', 'http://testserver/stream')
+
+    def test_error_in_an_async_streaming_response_under_asgi_is_unhandled_with_request(self):
+        with django_integration_installed():
+            with self.assertRaises(ValueError):
+                self.call_asgi('/astream')
+        self.assert_unhandled_django_event('/astream', 'http://testserver/astream')
+
     def test_file_response_is_still_handed_to_the_servers_file_wrapper(self):
         from django.core.handlers.wsgi import WSGIHandler
 
@@ -658,8 +712,34 @@ def download(request):
     return FileResponse(open(__file__, 'rb'))
 
 
+async def async_item(request, item_id):
+    cronitor.set_tag('view', '/async/{item_id}')
+    raise ValueError('async boom')
+
+
+def stream(request):
+    from django.http import StreamingHttpResponse
+    cronitor.set_tag('view', '/stream')
+
+    def body():
+        yield b'first'
+        raise ValueError('stream broke')
+    return StreamingHttpResponse(body())
+
+
+async def astream(request):
+    from django.http import StreamingHttpResponse
+    cronitor.set_tag('view', '/astream')
+
+    async def body():
+        yield b'first'
+        raise ValueError('stream broke')
+    return StreamingHttpResponse(body())
+
+
 def __getattr__(name):
     if name == 'urlpatterns':
         from django.urls import path
-        return [path('orders/<int:order_id>/checkout', checkout), path('download', download)]
+        return [path('orders/<int:order_id>/checkout', checkout), path('download', download),
+                path('async/<int:item_id>', async_item), path('stream', stream), path('astream', astream)]
     raise AttributeError(name)
