@@ -72,6 +72,13 @@ def init(integrations=True, django=None, **options):
     unknown = set(options) - set(INIT_OPTIONS)
     if unknown:
         raise TypeError('Unknown cronitor.init() option(s): %s' % ', '.join(sorted(unknown)))
+    if options.get('sample_rate') is not None:
+        rate = capture.as_sample_rate(options['sample_rate'])
+        if rate is None:
+            logger.warning('cronitor.init() ignored sample_rate=%r: it must be a number from 0 to 1.',
+                           options.pop('sample_rate'))
+        else:
+            options['sample_rate'] = rate
     for name, value in options.items():
         setattr(this, name, value)
     this._initialized = True

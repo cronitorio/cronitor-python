@@ -112,6 +112,42 @@ class BeforeSendTests(CaptureTestCase):
         self.assertNotIn('078-05-1120', ''.join(logs.output))
 
 
+class SampleRateTests(CaptureTestCase):
+
+    def sent(self, count=20):
+        ids = [cronitor.capture_message('hello %d' % i) for i in range(count)]
+        return len([event_id for event_id in ids if event_id])
+
+    def test_rate_decides_the_share_of_events_sent(self):
+        cronitor.init(integrations=False, sample_rate=0)
+        self.assertEqual(self.sent(), 0)
+        cronitor.init(integrations=False, sample_rate=1)
+        self.assertEqual(self.sent(), 20)
+        cronitor.init(integrations=False, sample_rate=0.5)
+        with patch('random.random', side_effect=[0.49, 0.5, 0.99, 0.0]):
+            self.assertEqual([bool(cronitor.capture_message('m')) for _ in range(4)], [True, False, False, True])
+        self.assertEqual(len(self.flushed_events()), 22)
+
+    def test_a_string_rate_from_the_environment_is_read_as_a_number(self):
+        cronitor.init(integrations=False, sample_rate='0.5')
+        self.assertEqual(cronitor.sample_rate, 0.5)
+        with patch('random.random', side_effect=[0.49, 0.5]):
+            self.assertEqual([bool(cronitor.capture_message('m')) for _ in range(2)], [True, False])
+        cronitor.sample_rate = '1.0'                      # assigned directly, without init()
+        self.assertEqual(self.sent(), 20)
+
+    def test_a_rate_that_is_not_a_number_from_0_to_1_is_rejected_with_a_warning(self):
+        for bad in ('half', 7, -0.1, float('nan'), [0.5]):
+            with self.assertLogs('cronitor', 'WARNING') as logs:
+                cronitor.init(integrations=False, sample_rate=bad)
+            self.assertIn('sample_rate', logs.output[0])
+            self.assertEqual(cronitor.sample_rate, 1.0)
+        cronitor.sample_rate = 'half'                     # assigned directly: warned about once, events still sent
+        with self.assertLogs('cronitor.capture', 'WARNING') as logs:
+            self.assertEqual(self.sent(), 20)
+        self.assertEqual(len(logs.records), 1)
+
+
 class PackageLoggerTests(unittest.TestCase):
 
     def test_cronitor_logger_is_stdlib_logger(self):

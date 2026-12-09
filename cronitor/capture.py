@@ -149,9 +149,37 @@ def _capture_message(message, level='info', monitor=None, series=None, tags=None
         return None
 
 
+def as_sample_rate(value):
+    """``value`` as a rate from 0 to 1, or None when it is not one. A string, as read from the
+    environment, counts when it holds a number."""
+    try:
+        rate = float(value)
+    except (TypeError, ValueError):
+        return None
+    return rate if 0 <= rate <= 1 else None
+
+
+_reported_sample_rate = None
+
+
+def _sample_rate():
+    """The share of events to send. A ``cronitor.sample_rate`` that makes no sense samples nothing out."""
+    global _reported_sample_rate
+    value = cronitor.sample_rate
+    if value is None:
+        return 1.0
+    rate = as_sample_rate(value)
+    if rate is None:
+        if _reported_sample_rate != repr(value):
+            _reported_sample_rate = repr(value)
+            _log.warning('Cronitor ignores sample_rate=%r: it must be a number from 0 to 1.', value)
+        return 1.0
+    return rate
+
+
 def _submit_event(event, hint):
-    rate = cronitor.sample_rate
-    if rate is not None and rate < 1 and random.random() >= rate:
+    rate = _sample_rate()
+    if rate < 1 and random.random() >= rate:
         return None
     before_send = cronitor.before_send
     if before_send is not None:

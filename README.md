@@ -210,6 +210,8 @@ cronitor.init(
 )
 ```
 
+`sample_rate` is a number from 0 to 1; a string that holds one, as read from an environment variable, is accepted. Any other value is ignored with a warning and every event is sent.
+
 If `before_send` raises, the event is dropped and a warning is logged: a scrubbing hook that fails never lets the unscrubbed event out.
 
 #### Privacy
