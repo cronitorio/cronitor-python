@@ -103,6 +103,29 @@ class LoggingTests(CaptureTestCase):
         self.assertEqual(exception['level'], 'error')
 
 
+    def test_access_log_lines_are_breadcrumbs_only_with_send_default_pii(self):
+        line = '203.0.113.9:0 - "POST /orders/123 HTTP/1.1" 500'
+        access_logs = [logging.getLogger(name) for name in ('uvicorn.access', 'gunicorn.access')]
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(patch.object(logging.Logger, 'callHandlers', logging.Logger.callHandlers))
+            for log in access_logs:
+                stack.enter_context(patch.object(log, 'level', logging.INFO))
+                stack.enter_context(patch.object(log, 'propagate', False))
+            integrations._install_logging()
+            with cronitor.scope.isolated():
+                for log in access_logs:
+                    log.info(line)
+                cronitor.capture_message('pii off')
+            with cronitor.scope.isolated(), patch.object(cronitor, 'send_default_pii', True):
+                for log in access_logs:
+                    log.info(line)
+                cronitor.capture_message('pii on')
+        pii_off, pii_on = self.flushed_events()
+        self.assertNotIn('breadcrumbs', pii_off)
+        self.assertEqual([(crumb['category'], crumb['message']) for crumb in pii_on['breadcrumbs']['values']],
+                         [('uvicorn.access', line), ('gunicorn.access', line)])
+
+
 class OwnTrafficTests(CaptureTestCase):
     """What the SDK itself sends must not come back as breadcrumbs: its URLs hold the API key."""
 

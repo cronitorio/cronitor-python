@@ -15,6 +15,9 @@ INGEST_THREAD = 'cronitor-ingest'
 MAX_LOG_PARAMS = 20
 logger = logging.getLogger('cronitor')
 ignored_loggers = {'cronitor'}
+# access logs: every line holds the client address, so they are ignored unless send_default_pii is set
+access_loggers = {'uvicorn.access', 'gunicorn.access', 'hypercorn.access', 'aiohttp.access', 'tornado.access',
+                  'werkzeug'}
 
 
 def install(django=None):
@@ -58,7 +61,8 @@ def _ours():
 
 
 def _ignored_logger(name):
-    return any(name == ignored or name.startswith(ignored + '.') for ignored in ignored_loggers)
+    ignored = ignored_loggers if cronitor.send_default_pii else ignored_loggers | access_loggers
+    return any(name == logger_name or name.startswith(logger_name + '.') for logger_name in ignored)
 
 
 def _threshold(level):
