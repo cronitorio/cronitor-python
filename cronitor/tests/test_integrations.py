@@ -1,4 +1,6 @@
 import importlib.util
+import io
+import json
 import logging
 import sys
 import threading
@@ -158,6 +160,126 @@ class WSGITests(CaptureTestCase):
         self.assertNotIn('request', after)
 
 
+class RequestSecretsInLocalsTests(CaptureTestCase):
+    """With local variables on, what the request block filters must not leave inside frame variables."""
+
+    SECRETS = ('secret-token', 'abc123', 'key-1', '203.0.113.9', 'hunter2')
+
+    def setUp(self):
+        super().setUp()
+        cronitor.include_local_variables = True
+
+    def assert_no_secrets(self, event):
+        frames = [frame for value in event['exception']['values'] for frame in value['stacktrace']['frames']]
+        self.assertTrue(any(frame.get('vars') for frame in frames))
+        # the source lines of these tests hold the secrets as literals, so source context is not searched
+        leaks = [(path, value) for path, value in _leaves(event) for secret in self.SECRETS
+                 if secret in str(value) and 'context' not in path]
+        self.assertEqual(leaks, [])
+
+    def test_wsgi_environ_is_not_serialized(self):
+        from cronitor.wsgi import CronitorWSGIMiddleware
+
+        def app(environ, start_response):
+            request_body = environ['wsgi.input'].read()
+            raise ValueError('wsgi boom')
+
+        environ = {'REQUEST_METHOD': 'POST', 'PATH_INFO': '/login', 'SERVER_NAME': 'localhost', 'SERVER_PORT': '80',
+                   'wsgi.version': (1, 0), 'wsgi.url_scheme': 'http',
+                   'wsgi.input': io.BytesIO(b'{"username": "ada", "password": "hunter2"}'),
+                   'HTTP_AUTHORIZATION': 'Bearer secret-token', 'HTTP_COOKIE': 'sessionid=abc123',
+                   'HTTP_X_API_KEY': 'key-1', 'REMOTE_ADDR': '203.0.113.9'}
+        with self.assertRaises(ValueError):
+            CronitorWSGIMiddleware(app)(environ, lambda status, headers: None)
+        event = self.only_event()
+        self.assert_no_secrets(event)
+        self.assertEqual(event['exception']['values'][-1]['stacktrace']['frames'][-1]['vars']['environ'], '<WSGI environ>')
+
+    def test_asgi_scope_and_body_are_not_serialized(self):
+        import asyncio
+        from cronitor.asgi import CronitorASGIMiddleware
+
+        async def app(asgi_scope, receive, send):
+            message = await receive()
+            payload = json.loads(message['body'])
+            raise ValueError('asgi boom')
+
+        async def receive():
+            return {'type': 'http.request', 'body': b'{"username": "ada", "password": "hunter2"}'}
+
+        async def send(message):
+            pass
+
+        asgi_scope = {'type': 'http', 'asgi': {'version': '3.0'}, 'method': 'POST', 'scheme': 'http', 'path': '/login',
+                      'query_string': b'', 'server': ('shop.test', 80), 'client': ('203.0.113.9', 5000),
+                      'headers': [(b'host', b'shop.test'), (b'content-type', b'application/json'),
+                                  (b'authorization', b'Bearer secret-token'), (b'cookie', b'sessionid=abc123'),
+                                  (b'x-api-key', b'key-1')]}
+        with self.assertRaises(ValueError):
+            asyncio.run(CronitorASGIMiddleware(app)(asgi_scope, receive, send))
+        event = self.only_event()
+        self.assert_no_secrets(event)
+        frame_vars = event['exception']['values'][-1]['stacktrace']['frames'][-1]['vars']
+        self.assertEqual(frame_vars['asgi_scope'], '<ASGI scope>')
+        self.assertEqual(frame_vars['payload'], "{'username': 'ada', 'password': [Filtered]}")
+
+    @unittest.skipUnless(HAS_FLASK, 'flask is not installed')
+    def test_flask_request_objects_are_not_serialized(self):
+        import flask
+        from cronitor import flask as flask_integration
+
+        app = flask.Flask('shop')
+
+        @app.post('/login')
+        def login():
+            request = flask.request._get_current_object()
+            body = flask.request.get_json()
+            raise ValueError('flask boom')
+
+        with patch.object(flask.Flask, 'wsgi_app', flask.Flask.wsgi_app):
+            flask_integration.install()
+            try:
+                app.test_client().post(
+                    '/login?token=abc123', json={'username': 'ada', 'password': 'hunter2'},
+                    headers={'Authorization': 'Bearer secret-token', 'Cookie': 'sessionid=abc123', 'X-Api-Key': 'key-1'},
+                    environ_base={'REMOTE_ADDR': '203.0.113.9'})
+            finally:
+                flask.request_started.disconnect(flask_integration._on_request_started)
+                flask.got_request_exception.disconnect(flask_integration._on_exception)
+        event = self.only_event()
+        self.assertEqual(event['request']['query_string'], 'token=abc123')
+        event['request']['query_string'] = ''
+        self.assert_no_secrets(event)
+        frame_vars = event['exception']['values'][-1]['stacktrace']['frames'][-1]['vars']
+        self.assertTrue(frame_vars['request'].startswith('<'), frame_vars['request'])
+        self.assertEqual(frame_vars['body'], "{'password': [Filtered], 'username': 'ada'}")
+
+
+    @unittest.skipUnless(HAS_FASTAPI, 'fastapi or httpx is not installed')
+    def test_fastapi_scope_request_and_body_are_not_serialized(self):
+        import fastapi
+        from fastapi.testclient import TestClient
+        from starlette.applications import Starlette
+        from cronitor import starlette as starlette_integration
+
+        app = fastapi.FastAPI()
+
+        @app.post('/login')
+        async def login(request: fastapi.Request, payload: dict):
+            raise ValueError('fastapi boom')
+
+        with patch.object(Starlette, '__call__', Starlette.__call__):
+            starlette_integration.install()
+            TestClient(app, raise_server_exceptions=False, client=('203.0.113.9', 5000)).post(
+                '/login', json={'username': 'ada', 'password': 'hunter2'},
+                headers={'Authorization': 'Bearer secret-token', 'Cookie': 'sessionid=abc123', 'X-Api-Key': 'key-1'})
+        event = self.only_event()
+        self.assert_no_secrets(event)
+        frame_vars = event['exception']['values'][-1]['stacktrace']['frames'][-1]['vars']
+        self.assertEqual(frame_vars['payload'], "{'username': 'ada', 'password': [Filtered]}")
+        self.assertEqual(frame_vars['request'], '<starlette.requests.Request>')
+
+
 class ASGITests(CaptureTestCase):
 
     def test_raw_asgi_error_has_normalized_path_transaction_and_no_cookies_or_user_ip(self):
@@ -285,6 +407,18 @@ class FastAPITests(CaptureTestCase):
             self.assertEqual(event['request']['headers'][header], '[Filtered]')
         self.assertNotIn('user', event)
         self.assertEqual(event['exception']['values'][-1]['stacktrace']['frames'][0]['module'], 'starlette.applications')
+
+
+def _leaves(value, path=''):
+    """Every (path, scalar) in a JSON-like value."""
+    if isinstance(value, dict):
+        for key, item in value.items():
+            yield from _leaves(item, '%s.%s' % (path, key))
+    elif isinstance(value, list):
+        for index, item in enumerate(value):
+            yield from _leaves(item, '%s[%d]' % (path, index))
+    else:
+        yield path, value
 
 
 def checkout(request, order_id):

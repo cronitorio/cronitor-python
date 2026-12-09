@@ -366,25 +366,121 @@ def _frame(frame, lineno):
     return result
 
 
-_var_repr = reprlib.Repr()
-_var_repr.maxlevel = 3
-_var_repr.maxstring = _var_repr.maxother = MAX_VAR_LENGTH
-_var_repr.maxlist = _var_repr.maxtuple = _var_repr.maxdict = _var_repr.maxset = 10
+MAX_VAR_ITEMS = 10
+MAX_VAR_DEPTH = 3
+# a local of one of these packages holds a request, a response or a connection
+_WEB_PACKAGES = frozenset(('django', 'rest_framework', 'flask', 'werkzeug', 'starlette', 'fastapi', 'uvicorn',
+                           'gunicorn', 'hypercorn', 'daphne', 'asgiref', 'wsgiref', 'aiohttp', 'tornado'))
+_CLIENT_ADDRESS_KEYS = frozenset(('remote_addr', 'client_ip', 'ip_address'))
+_CREDENTIALS = re.compile(r'\b(?:bearer|basic)\s+[A-Za-z0-9._~+/=-]{8,}', re.IGNORECASE)
+_SENSITIVE_PAIR = re.compile(
+    r'''((?:[\w.-]*(?:%s)[\w.-]*)["']?\s*[:=]\s*["']?)[^"'&\s,;{}]+''' % '|'.join(SENSITIVE_KEYS), re.IGNORECASE)
 
 
 def _frame_vars(frame):
     result = {}
     for name, value in list(frame.f_locals.items())[:MAX_VARS]:
         name = _safe_str(name)
-        if is_sensitive(name):
-            result[name] = FILTERED
-            continue
         try:
-            text = _var_repr.repr(value)
+            text = _var_text(name, value, 0)
         except Exception:
             text = '<unrepresentable %s>' % type(value).__name__
-        result[name] = FILTERED if _is_card_number(text) else _truncate(text, MAX_VAR_LENGTH)
+        result[name] = _truncate(text, MAX_VAR_LENGTH)
     return result
+
+
+def _var_text(key, value, depth):
+    """A short text for a local variable, or for the item stored under ``key`` inside one.
+
+    The value of a sensitive key is filtered at any depth, as in request data. A WSGI environ, an
+    ASGI scope and the request objects of the web frameworks are never serialized.
+    """
+    if key is not None and _sensitive_key(key):
+        return FILTERED
+    kind = type(value)
+    if kind is str:
+        return _leaf(repr(scrub_text(value[:MAX_VAR_LENGTH])), len(value) > MAX_VAR_LENGTH)
+    if kind in (bytes, bytearray):
+        return _leaf(scrub_text(repr(value[:MAX_VAR_LENGTH])), len(value) > MAX_VAR_LENGTH)
+    marker = _request_marker(value)
+    if marker is not None:
+        return marker
+    if kind is dict:
+        if depth >= MAX_VAR_DEPTH:
+            return '{...}'
+        items = ['%s: %s' % (_var_text(None, name, depth + 1), _var_text(name, item, depth + 1))
+                 for name, item in list(value.items())[:MAX_VAR_ITEMS]]
+        return '{%s}' % _joined(items, len(value))
+    if kind in _SEQUENCE_BRACKETS:
+        opening, closing = _SEQUENCE_BRACKETS[kind]
+        if depth >= MAX_VAR_DEPTH:
+            return '%s...%s' % (opening, closing)
+        members = list(value)[:MAX_VAR_ITEMS]
+        if kind in (list, tuple) and len(value) == 2 and _sensitive_key(members[0]):
+            # a (name, value) pair, as in a list of headers
+            items = [_var_text(None, members[0], depth + 1), FILTERED]
+        else:
+            items = [_var_text(None, item, depth + 1) for item in members]
+        return '%s%s%s' % (opening, _joined(items, len(value)), closing)
+    return _leaf(_var_repr.repr(value))
+
+
+_SEQUENCE_BRACKETS = {list: ('[', ']'), tuple: ('(', ')'), set: ('{', '}'), frozenset: ('frozenset({', '})')}
+
+
+def _leaf(text, cut=False):
+    if _is_card_number(text):
+        return FILTERED
+    return text + '...' if cut else text
+
+
+def _joined(items, total):
+    return ', '.join(items + ['...'] if total > len(items) else items)
+
+
+def _sensitive_key(key):
+    if isinstance(key, bytes):
+        key = key.decode('latin-1')
+    if not isinstance(key, str):
+        return False
+    name = key.lower().replace('-', '_')
+    if name.startswith('http_'):
+        name = name[5:]
+    if is_sensitive(name):
+        return True
+    if cronitor.send_default_pii:
+        return False
+    from . import web
+    return name in _CLIENT_ADDRESS_KEYS or name.replace('_', '-') in web.IP_HEADERS
+
+
+def _request_marker(value):
+    try:
+        if isinstance(value, dict):
+            if 'wsgi.input' in value or 'wsgi.version' in value:
+                return '<WSGI environ>'
+            if value.get('type') in ('http', 'websocket', 'lifespan') and ('asgi' in value or 'headers' in value):
+                return '<ASGI scope>'
+            return None
+        module = _safe_str(getattr(type(value), '__module__', ''))
+        if module.split('.', 1)[0] in _WEB_PACKAGES:
+            return '<%s.%s>' % (module, type(value).__name__)
+    except Exception:
+        pass
+    return None
+
+
+def scrub_text(text):
+    """``text`` with credentials (``Bearer ...``) and the values of sensitive ``name=value`` or
+    ``"name": "value"`` pairs replaced, for strings that hold a raw header, query string or body."""
+    text = _CREDENTIALS.sub(FILTERED, text)
+    return _SENSITIVE_PAIR.sub(lambda match: match.group(1) + FILTERED, text)
+
+
+_var_repr = reprlib.Repr()
+_var_repr.maxlevel = 3
+_var_repr.maxstring = _var_repr.maxother = MAX_VAR_LENGTH
+_var_repr.maxlist = _var_repr.maxtuple = _var_repr.maxdict = _var_repr.maxset = 10
 
 
 def _is_card_number(text):

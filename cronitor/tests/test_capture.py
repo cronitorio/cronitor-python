@@ -137,6 +137,61 @@ class CaptureExceptionTests(CaptureTestCase):
         self.assertEqual(frame_vars, {'amount': '49', 'api_token': '[Filtered]', 'user_password': '[Filtered]',
                                       'card': '[Filtered]'})
 
+    def test_request_shaped_locals_are_never_serialized_and_nested_keys_are_scrubbed(self):
+        cronitor.include_local_variables = True
+
+        def handle():
+            environ = {'wsgi.version': (1, 0), 'REQUEST_METHOD': 'GET', 'HTTP_AUTHORIZATION': 'Bearer environ-token',
+                       'REMOTE_ADDR': '203.0.113.9'}
+            scope = {'type': 'http', 'asgi': {'version': '3.0'}, 'client': ('203.0.113.9', 5000),
+                     'headers': [(b'authorization', b'Bearer scope-token')]}
+            headers = [(b'host', b'shop.test'), (b'authorization', b'Bearer pair-token'),
+                       (b'x-forwarded-for', b'198.51.100.7'), ('X-Api-Key', 'pair-key')]
+            meta = {'HTTP_COOKIE': 'sessionid=meta-cookie', 'HTTP_X_API_KEY': 'meta-key', 'REMOTE_ADDR': '198.51.100.7',
+                    'PATH_INFO': '/orders'}
+            payload = {'username': 'ada', 'login': {'password': 'nested-pw', 'otp': 123456},
+                       'lines': [{'number': '4242424242424242'}]}
+            raw_body = b'{"username": "ada", "password": "raw-pw"}'
+            form = 'username=ada&password=form-pw&next=/home'
+            header_line = 'Authorization: Bearer line-token'
+            amount = 49
+            raise ValueError('declined')
+        try:
+            handle()
+        except ValueError as e:
+            cronitor.capture_exception(e)
+        frame_vars = self.only_event()['exception']['values'][0]['stacktrace']['frames'][-1]['vars']
+        self.assertEqual(frame_vars['environ'], '<WSGI environ>')
+        self.assertEqual(frame_vars['scope'], '<ASGI scope>')
+        self.assertEqual(frame_vars['headers'], "[(b'host', b'shop.test'), (b'authorization', [Filtered]), "
+                                                "(b'x-forwarded-for', [Filtered]), ('X-Api-Key', [Filtered])]")
+        self.assertEqual(frame_vars['meta'], "{'HTTP_COOKIE': [Filtered], 'HTTP_X_API_KEY': [Filtered], "
+                                             "'REMOTE_ADDR': [Filtered], 'PATH_INFO': '/orders'}")
+        self.assertEqual(frame_vars['payload'], "{'username': 'ada', 'login': {'password': [Filtered], 'otp': 123456}, "
+                                                "'lines': [{'number': [Filtered]}]}")
+        self.assertEqual(frame_vars['raw_body'], 'b\'{"username": "ada", "password": "[Filtered]"}\'')
+        self.assertEqual(frame_vars['form'], "'username=ada&password=[Filtered]&next=/home'")
+        self.assertEqual(frame_vars['header_line'], "'Authorization: [Filtered]'")
+        self.assertEqual(frame_vars['amount'], '49')
+        text = json.dumps(frame_vars)
+        for secret in ('token', '-pw', 'meta-', 'pair-key', '203.0.113.9', '198.51.100.7'):
+            self.assertNotIn(secret, text)
+
+    def test_client_addresses_in_locals_are_kept_with_send_default_pii(self):
+        cronitor.include_local_variables = True
+
+        def handle():
+            meta = {'REMOTE_ADDR': '198.51.100.7', 'HTTP_AUTHORIZATION': 'Bearer meta-token'}
+            raise ValueError('declined')
+        try:
+            with patch.object(cronitor, 'send_default_pii', True):
+                handle()
+        except ValueError as e:
+            with patch.object(cronitor, 'send_default_pii', True):
+                cronitor.capture_exception(e)
+        frame_vars = self.only_event()['exception']['values'][0]['stacktrace']['frames'][-1]['vars']
+        self.assertEqual(frame_vars['meta'], "{'REMOTE_ADDR': '198.51.100.7', 'HTTP_AUTHORIZATION': [Filtered]}")
+
     def test_runtime_and_os_contexts_are_only_added_after_init(self):
         cronitor.capture_message('before init')
         with patch.object(cronitor, 'release', None):
