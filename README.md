@@ -163,7 +163,7 @@ After `init()`:
 - An exception that nothing catches, in the main thread or any other thread, is sent as unhandled (`sys.excepthook`, `threading.excepthook`).
 - Log records at `ERROR` and above are sent as events with the logger name and the message template and arguments, and with the exception when the record has one (`logger.exception`). Records at `INFO` and above are kept as breadcrumbs. Change the thresholds with `log_event_level` and `log_breadcrumb_level` (`None` turns either off). The SDK's own `cronitor` loggers are ignored.
 - Outbound HTTP requests made with `http.client` (and so `requests`, `urllib3` and `urllib`) are kept as breadcrumbs with the method, URL without the query string, and status.
-- When Django is importable, every request runs in its own scope and an exception that escapes a view is sent as unhandled with the request (URL, method, query string, headers, form fields) and the URL route as the transaction, for example `/orders/{order_id}/checkout`. SQL queries are kept as breadcrumbs, without their parameters. Pass `django=False` to skip it.
+- When Django is importable, every request runs in its own scope and an exception that escapes a view is sent as unhandled with the request (URL, method, query string, headers, and form fields the app has already read) and the URL route as the transaction, for example `/orders/{order_id}/checkout`. SQL queries are kept as breadcrumbs, without their parameters. Pass `django=False` to skip it.
 
 The last 100 breadcrumbs (`max_breadcrumbs`) are attached to each event. `cronitor.init(integrations=False)` sets options without installing anything. Settings you assign directly, such as `cronitor.ingest_key = ...`, keep working.
 
@@ -177,7 +177,7 @@ cronitor.set_context('order', {'id': 'ord_7', 'total': 49})
 cronitor.add_breadcrumb(message='cache warmed', category='cache')
 ```
 
-These apply to every later event from the same scope. Inside a Django request they last for that request only; use `with cronitor.scope.isolated():` to get the same isolation around other units of work. Tags and extra passed to `capture_exception` or `capture_message` win over the scope's. Every event also carries `runtime` and `os` contexts.
+These apply to every later event from the same scope. Set in the main thread, they apply process-wide; each other thread starts with a copy of that scope, and inside a Django request they last for that request only; use `with cronitor.scope.isolated():` to get the same isolation around other units of work. Tags and extra passed to `capture_exception` or `capture_message` win over the scope's. Every event also carries `runtime` and `os` contexts.
 
 #### Filtering and sampling
 
