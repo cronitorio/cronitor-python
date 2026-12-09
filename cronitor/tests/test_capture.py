@@ -494,7 +494,7 @@ class CaptureExceptionTests(CaptureTestCase):
             event_id = cronitor.capture_exception(e, extra={'blob': 'x' * 2000000})
         self.assertRegex(event_id, HEX32)
         event = self.only_event()
-        self.assertEqual(event['extra'], {'_trimmed': 'local variables dropped; source context dropped; extra dropped: event over 900 KB'})
+        self.assertEqual(event['extra'], {'_trimmed': 'local variables dropped; source context dropped; extra dropped: event over 200 KB'})
         frame = event['exception']['values'][0]['stacktrace']['frames'][-1]
         self.assertEqual(frame['context_line'].strip(), "raise ValueError('x')")
         self.assertNotIn('pre_context', frame)

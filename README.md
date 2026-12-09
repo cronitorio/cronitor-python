@@ -253,6 +253,8 @@ monitor.capture_message('Import finished with warnings', level='warning')
 
 `capture_exception` and `capture_message` return the event id, or `None` if nothing was sent (for example when `cronitor.ingest_key` is not configured). Events include the exception chain (`raise ... from ...`), the members of an exception group, stack frames with five lines of source context, the hostname, release, and environment. Local variables are left out unless you set `include_local_variables=True` (see Privacy). `fingerprint` accepts a string or a list of strings for custom grouping; omit it to use Cronitor's default grouping.
 
+An event is at most 200 KB of JSON, the size Cronitor's ingest accepts whole. A larger one is trimmed until it fits, in this order: local variables, the source lines around each frame, `extra`, breadcrumbs, the request body, and then the oldest frames of each exception (the last 20 are kept, then 10, 5, 2, 1). `extra['_trimmed']` on the event says what was dropped.
+
 Queued events are flushed automatically when the process exits. Call `cronitor.flush(timeout=2.0)` to flush earlier, for example at the end of a serverless handler.
 
 Events are sent from a background thread. Under uWSGI, threads do not run unless you start it with `--enable-threads` (or `enable-threads = true`), so set that option or no event is sent.

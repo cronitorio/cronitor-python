@@ -34,8 +34,9 @@ DEFAULT_INGEST_TIMEOUT = 5
 SEND_RETRIES = 1
 MAX_RETRY_AFTER = 60.0
 ATEXIT_FLUSH_TIMEOUT = 2.0
-# the server drops event items over 1 MB; oversized events are trimmed to this
-MAX_EVENT_BYTES = 900 * 1024
+# The server strips or drops, without an error, whatever does not fit its 240 KiB queue message.
+# Every Cronitor SDK therefore trims its events to 200 KB of event JSON.
+MAX_EVENT_BYTES = 200 * 1000
 # frames kept per exception, tried in turn until the event fits
 TRIMMED_FRAMES = (20, 10, 5, 2, 1)
 
@@ -205,7 +206,8 @@ def event_bytes(event):
     ``cronitor.api_key`` and ``cronitor.ingest_key`` are replaced wherever they appear in it.
 
     An oversized event loses, until it fits: every frame's local variables, then its source context, then
-    ``extra``, then all but the last 20 frames of each exception, then all but the last 10, 5, 2 and 1.
+    ``extra``, then the breadcrumbs, then the request body, then all but the last 20 frames of each
+    exception, then all but the last 10, 5, 2 and 1.
     ``extra['_trimmed']`` says what was dropped. The caller's dict is not changed.
     """
     payload = json_bytes(event)
@@ -228,7 +230,7 @@ def event_bytes(event):
             dropped[step] = note
             extra = event.get('extra')
             extra = dict(extra) if isinstance(extra, dict) else {}
-            extra['_trimmed'] = '%s: event over %d KB' % ('; '.join(dropped.values()), MAX_EVENT_BYTES // 1024)
+            extra['_trimmed'] = '%s: event over %d KB' % ('; '.join(dropped.values()), MAX_EVENT_BYTES // 1000)
             event['extra'] = extra
             payload = json_bytes(event)
             if len(payload) <= MAX_EVENT_BYTES:
@@ -302,6 +304,18 @@ def _drop_extra(event):
     return True
 
 
+def _drop_breadcrumbs(event):
+    return bool(event.pop('breadcrumbs', None))
+
+
+def _drop_request_body(event):
+    request = event.get('request')
+    if not isinstance(request, dict) or 'data' not in request:
+        return False
+    event['request'] = {key: value for key, value in request.items() if key != 'data'}
+    return True
+
+
 def _keep_last_frames(count, event):
     cut = False
     for frames in _own_frames(event):
@@ -316,6 +330,8 @@ _EVENT_TRIMS = (
     ('vars', 'local variables dropped', _drop_vars),
     ('context', 'source context dropped', _drop_source_context),
     ('extra', 'extra dropped', _drop_extra),
+    ('breadcrumbs', 'breadcrumbs dropped', _drop_breadcrumbs),
+    ('request', 'request body dropped', _drop_request_body),
 ) + tuple(('frames', 'frames cut to the last %d per exception' % count, functools.partial(_keep_last_frames, count))
           for count in TRIMMED_FRAMES)
 
