@@ -1,3 +1,4 @@
+import importlib.util
 import logging
 import sys
 import threading
@@ -8,10 +9,7 @@ import cronitor
 from cronitor import integrations
 from cronitor.tests.test_capture import CaptureTestCase
 
-try:
-    import django
-except ImportError:
-    django = None
+HAS_DJANGO = importlib.util.find_spec('django') is not None
 
 
 class UncaughtExceptionTests(CaptureTestCase):
@@ -64,11 +62,12 @@ class LoggingTests(CaptureTestCase):
         self.assertEqual(exception['level'], 'error')
 
 
-@unittest.skipIf(django is None, 'django is not installed')
+@unittest.skipUnless(HAS_DJANGO, 'django is not installed')
 class DjangoTests(CaptureTestCase):
 
     @classmethod
     def setUpClass(cls):
+        import django
         from django.conf import settings
         if not settings.configured:
             settings.configure(
@@ -120,6 +119,8 @@ def checkout(request, order_id):
     raise ValueError('declined')
 
 
-if django is not None:
-    from django.urls import path
-    urlpatterns = [path('orders/<int:order_id>/checkout', checkout)]
+def __getattr__(name):
+    if name == 'urlpatterns':
+        from django.urls import path
+        return [path('orders/<int:order_id>/checkout', checkout)]
+    raise AttributeError(name)
