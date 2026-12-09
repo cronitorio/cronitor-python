@@ -68,7 +68,6 @@ class PackageLoggerTests(unittest.TestCase):
     def test_cronitor_logger_is_stdlib_logger(self):
         self.assertIsInstance(cronitor.logger, logging.Logger)
         self.assertIs(cronitor.logger, logging.getLogger('cronitor'))
-        self.assertFalse(hasattr(cronitor, 'LogHandler'))
         self.assertFalse(hasattr(cronitor, 'service'))
 
 

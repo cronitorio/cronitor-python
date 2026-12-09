@@ -37,6 +37,12 @@ MAX_EVENT_BYTES = 900 * 1024
 TRIMMED_FRAMES = 20
 
 EVENT_CONTENT_TYPE = 'application/json'
+LOG_CONTENT_TYPE = 'application/vnd.sentry.items.log+json'
+# log records wait at most this long for more records to share their envelope
+LOG_LINGER_SECONDS = 2.0
+MAX_LOG_BATCH = 100
+# log records are refused once the queue is this full, so they cannot crowd out events
+LOG_QUEUE_SHARE = 0.8
 
 _start_lock = threading.Lock()
 
@@ -261,6 +267,14 @@ def event_envelope(payload, event_id, sent_at=None, dsn=None):
     return serialize_envelope(headers, [(item, payload)])
 
 
+def log_envelope(records, sent_at=None, dsn=None):
+    headers = {'sent_at': format_timestamp(sent_at), 'sdk': sdk_info()}
+    if dsn:
+        headers['dsn'] = dsn
+    item = {'type': 'log', 'item_count': len(records), 'content_type': LOG_CONTENT_TYPE}
+    return serialize_envelope(headers, [(item, json_bytes({'items': records}))])
+
+
 def _seconds(value):
     try:
         seconds = float(value)
@@ -319,6 +333,17 @@ class Transport(object):
             return False
         ingest_key, url, public_dsn = credentials
         return self._put(('event', url, ingest_key, public_dsn, event['event_id'], event_bytes(event)))
+
+    def submit_log(self, record):
+        """Queue one log record dict. Returns False when it was not queued."""
+        credentials = self._credentials()
+        if credentials is None:
+            return False
+        if self._queue is not None and self._queue.qsize() >= self._maxsize * LOG_QUEUE_SHARE:
+            self.dropped += 1
+            return False
+        ingest_key, url, public_dsn = credentials
+        return self._put(('log', url, ingest_key, public_dsn, record))
 
     def flush(self, timeout=2.0):
         """Wait up to ``timeout`` seconds for queued items to be sent."""
@@ -384,19 +409,43 @@ class Transport(object):
     # worker side
 
     def _run(self, q):
+        # log records for one destination, held until the batch is full or LOG_LINGER_SECONDS old
+        batch, deadline = None, 0.0
         while True:
-            item = q.get()
+            try:
+                item = q.get(timeout=max(0.0, deadline - time.monotonic())) if batch else q.get()
+            except queue.Empty:
+                batch = self._send_logs(batch)
+                continue
             try:
                 kind = item[0]
                 if kind == 'event':
                     _, url, ingest_key, public_dsn, event_id, payload = item
                     self._deliver(url, ingest_key, event_envelope(payload, event_id, dsn=public_dsn))
+                elif kind == 'log':
+                    destination, record = item[1:4], item[4]
+                    if batch is not None and batch[0] != destination:
+                        batch = self._send_logs(batch)
+                    if batch is None:
+                        batch, deadline = (destination, []), time.monotonic() + LOG_LINGER_SECONDS
+                    batch[1].append(record)
+                    if len(batch[1]) >= MAX_LOG_BATCH:
+                        batch = self._send_logs(batch)
                 elif kind == 'flush':
+                    batch = self._send_logs(batch)
                     item[1].set()
             except Exception as e:
+                batch = None
                 logger.warning('Cronitor could not send an envelope: %s', e)
             finally:
                 q.task_done()
+
+    def _send_logs(self, batch):
+        """Send a batch of log records as one envelope. Returns None, the empty batch."""
+        if batch:
+            (url, ingest_key, public_dsn), records = batch
+            self._deliver(url, ingest_key, log_envelope(records, dsn=public_dsn), count=len(records))
+        return None
 
     def _deliver(self, url, ingest_key, body, count=1):
         """Send one envelope holding ``count`` items, or drop it while rate limited."""
@@ -467,6 +516,10 @@ def configured():
 
 def submit_event(event):
     return _transport.submit_event(event)
+
+
+def submit_log(record):
+    return _transport.submit_log(record)
 
 
 def flush(timeout=2.0):

@@ -231,6 +231,32 @@ event = group.event(events['data'][0]['event_id'])
 
 `ErrorApp.list` and `ErrorGroup.list` return one page (`page`, `pageSize`, default 50 rows). Pass `auto_paginate=True` to fetch every page. The API returns at most 200 rows in a page, so auto-pagination uses a page size of 200 when `pageSize` is larger.
 
+## Logs
+
+Log lines use the same `cronitor.ingest_key` as error tracking. Send the records of the standard `logging` module with a handler, or send one line directly:
+
+```python
+import logging
+import cronitor
+
+cronitor.ingest_key = '<ingest_key>'
+
+logging.getLogger().addHandler(cronitor.LoggingHandler())   # INFO and above; pass level=logging.DEBUG for more
+logging.getLogger('billing').warning('payment declined for order %s', 42)
+
+cronitor.log('payment declined', level='warning', order_id=42)
+```
+
+Lines are sent in batches from a background thread and never block or raise. Each line carries the environment, the release, the hostname and a trace id. An exception captured in the same context carries the same trace id, so Cronitor shows the lines that led to an error. Lines logged inside `@cronitor.job` or a monitored Celery task also carry the monitor and the run, and each run has its own trace. Everything else in a process shares one trace; give a unit of work its own with `start_trace`:
+
+```python
+token = cronitor.start_trace()
+try:
+    handle(request)
+finally:
+    cronitor.end_trace(token)
+```
+
 ## Configuring Monitors
 
 ### YAML Configuration File
