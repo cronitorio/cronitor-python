@@ -34,7 +34,7 @@ ingest_timeout = ingest.timeout_seconds(os.getenv('CRONITOR_INGEST_TIMEOUT'))
 release = os.getenv('CRONITOR_RELEASE', None)
 capture_exceptions = True
 send_default_pii = False
-include_local_variables = True
+include_local_variables = False
 before_send = None
 ignore_errors = []
 sample_rate = 1.0
@@ -47,6 +47,9 @@ INIT_OPTIONS = ('api_key', 'ingest_key', 'ingest_url', 'ingest_timeout', 'enviro
                 'ignore_errors', 'sample_rate', 'max_breadcrumbs', 'log_event_level', 'log_breadcrumb_level')
 
 celerybeat_only = False
+
+# set by init(). Until then events carry exactly what 4.10.0 sent.
+_initialized = False
 
 # monitor attributes can be synced at process startup
 monitor_attributes = []
@@ -62,12 +65,16 @@ def init(integrations=True, django=None, **options):
     With ``integrations`` (the default) uncaught exceptions in any thread and ERROR log
     records are sent, and INFO log records and outbound HTTP requests become breadcrumbs.
     The Django integration is installed when Django is importable, or when ``django=True``.
+
+    Events sent after ``init()`` also carry the ``runtime`` and ``os`` contexts. Local variables
+    are only sent with ``include_local_variables=True``.
     """
     unknown = set(options) - set(INIT_OPTIONS)
     if unknown:
         raise TypeError('Unknown cronitor.init() option(s): %s' % ', '.join(sorted(unknown)))
     for name, value in options.items():
         setattr(this, name, value)
+    this._initialized = True
     if integrations:
         from . import integrations as automatic
         automatic.install(django=django)

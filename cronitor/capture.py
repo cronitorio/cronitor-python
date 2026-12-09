@@ -251,7 +251,8 @@ def _base_event(level, monitor, series, tags, extra, fingerprint, env):
         event['release'] = _truncate(_safe_str(cronitor.release), MAX_FIELD_LENGTH)
     if env:
         event['environment'] = _truncate(_safe_str(env), MAX_FIELD_LENGTH)
-    event['contexts'] = _default_contexts()
+    if cronitor._initialized:
+        event['contexts'] = _default_contexts()
     return scope.current().apply(event)
 
 

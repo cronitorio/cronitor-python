@@ -192,7 +192,7 @@ cronitor.set_context('order', {'id': 'ord_7', 'total': 49})
 cronitor.add_breadcrumb(message='cache warmed', category='cache')
 ```
 
-These apply to every later event from the same scope. Set in the main thread, they apply process-wide; each other thread starts with a copy of that scope, and inside a Django request they last for that request only; use `with cronitor.scope.isolated():` to get the same isolation around other units of work. Tags and extra passed to `capture_exception` or `capture_message` win over the scope's. Every event also carries `runtime` and `os` contexts.
+These apply to every later event from the same scope. Set in the main thread, they apply process-wide; each other thread starts with a copy of that scope, and inside a Django request they last for that request only; use `with cronitor.scope.isolated():` to get the same isolation around other units of work. Tags and extra passed to `capture_exception` or `capture_message` win over the scope's. After `cronitor.init()`, every event also carries `runtime` and `os` contexts.
 
 #### Filtering and sampling
 
@@ -214,7 +214,9 @@ cronitor.init(
 
 By default, as in Sentry's SDK, no user, cookies or client IP addresses are collected automatically: `X-Forwarded-For` and similar headers are filtered. Set `send_default_pii=True` to add the logged-in user (Django's `request.user`, Flask-Login's `current_user`, or Starlette's `request.user`), the client IP, and cookies. `Authorization`, `Cookie` and API key headers, and form fields, cookies and local variables whose names look sensitive (password, secret, token, api_key, auth, session, cookie, card, cvv, iban, jwt, signature and similar) are always replaced with `[Filtered]`, and so is any local variable whose value looks like a payment card number. A user you set with `cronitor.set_user()` is always sent.
 
-Local variables are sent by default, as in Sentry's SDK: each frame carries up to 50 variables, each a `repr` cut to 256 characters, with nested containers shortened. Turn them off with `include_local_variables=False` (or `cronitor.include_local_variables = False`).
+Local variables are never sent unless you turn them on with `cronitor.init(include_local_variables=True)` (or `cronitor.include_local_variables = True`). Each frame then carries up to 50 variables, each a `repr` cut to 256 characters, with nested containers shortened.
+
+Without `cronitor.init()`, `capture_exception` and `capture_message` send exactly the event that version 4.10.0 sent: no local variables, no `runtime` and `os` contexts, and nothing is captured automatically.
 
 #### Capturing exceptions and messages
 
@@ -245,7 +247,7 @@ monitor.capture_exception()   # inside an except block, defaults to the current 
 monitor.capture_message('Import finished with warnings', level='warning')
 ```
 
-`capture_exception` and `capture_message` return the event id, or `None` if nothing was sent (for example when `cronitor.ingest_key` is not configured). Events include the exception chain (`raise ... from ...`), the members of an exception group, stack frames with five lines of source context, the hostname, release, and environment. Local variables are included, with sensitive names and card numbers filtered (see Privacy); set `include_local_variables=False` to leave them out. `fingerprint` accepts a string or a list of strings for custom grouping; omit it to use Cronitor's default grouping.
+`capture_exception` and `capture_message` return the event id, or `None` if nothing was sent (for example when `cronitor.ingest_key` is not configured). Events include the exception chain (`raise ... from ...`), the members of an exception group, stack frames with five lines of source context, the hostname, release, and environment. Local variables are left out unless you set `include_local_variables=True` (see Privacy). `fingerprint` accepts a string or a list of strings for custom grouping; omit it to use Cronitor's default grouping.
 
 Queued events are flushed automatically when the process exits. Call `cronitor.flush(timeout=2.0)` to flush earlier, for example at the end of a serverless handler.
 
