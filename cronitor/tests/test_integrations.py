@@ -126,6 +126,37 @@ class LoggingTests(CaptureTestCase):
                          [('uvicorn.access', line), ('gunicorn.access', line)])
 
 
+class HttpBreadcrumbTests(CaptureTestCase):
+
+    def test_outbound_requests_are_breadcrumbs_without_the_query_string_and_the_sdks_own_are_not(self):
+        import http.client
+        import urllib.error
+        import urllib.request
+        from cronitor.tests.local_server import LocalServer
+
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with LocalServer() as api, LocalServer() as cronitor_host, \
+                patch.object(http.client.HTTPConnection, 'putrequest', http.client.HTTPConnection.putrequest), \
+                patch.object(http.client.HTTPConnection, 'getresponse', http.client.HTTPConnection.getresponse), \
+                cronitor.scope.isolated():
+            integrations._install_httplib()
+            cronitor.ingest_url = cronitor_host.url
+            opener.open(api.url + '/v1/orders?token=abc', timeout=10).read()
+            requests.post(api.url + '/v1/charges', data=b'{}', timeout=10)
+            api.status = 503
+            with self.assertRaises(urllib.error.HTTPError):
+                opener.open(api.url + '/v1/refunds', timeout=10)
+            self.assertTrue(cronitor.Monitor('nightly-import').ping(state='run'))
+            cronitor.capture_message('after the requests')
+        self.assertEqual(len(cronitor_host.requests), 1)
+        crumbs = self.only_event()['breadcrumbs']['values']
+        self.assertEqual([(crumb['type'], crumb['category'], crumb['data']) for crumb in crumbs], [
+            ('http', 'httplib', {'method': 'GET', 'url': api.url + '/v1/orders', 'status_code': 200}),
+            ('http', 'httplib', {'method': 'POST', 'url': api.url + '/v1/charges', 'status_code': 200}),
+            ('http', 'httplib', {'method': 'GET', 'url': api.url + '/v1/refunds', 'status_code': 503}),
+        ])
+
+
 class OwnTrafficTests(CaptureTestCase):
     """What the SDK itself sends must not come back as breadcrumbs: its URLs hold the API key."""
 
