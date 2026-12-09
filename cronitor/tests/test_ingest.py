@@ -158,6 +158,24 @@ class EventSizeTests(unittest.TestCase):
         self.assertIn('pre_context', event['exception']['values'][0]['stacktrace']['frames'][0])
 
 
+    def test_frames_are_cut_further_until_the_event_fits(self):
+        # 10 exceptions x 20 frames x 5000 bytes is still over the limit: long paths or long lines do this
+        event = _exception_event(line='x' * 5000)
+        sent = self.sent_event(event)
+        counts = {len(value['stacktrace']['frames']) for value in sent['exception']['values']}
+        self.assertEqual(counts, {10})
+        self.assertEqual(sent['exception']['values'][-1]['stacktrace']['frames'][-1]['function'], 'f99')
+        self.assertEqual(sent['extra'], {'_trimmed': 'source context dropped; '
+                                                     'frames cut to the last 10 per exception: event over 900 KB'})
+
+    def test_trimming_ends_with_one_frame_per_exception(self):
+        with patch('cronitor.ingest.MAX_EVENT_BYTES', 3000):
+            sent = self.sent_event(_exception_event(line='x' * 100))
+        self.assertEqual([len(value['stacktrace']['frames']) for value in sent['exception']['values']], [1] * 10)
+        self.assertEqual(sent['extra'], {'_trimmed': 'source context dropped; '
+                                                     'frames cut to the last 1 per exception: event over 2 KB'})
+
+
 class VersionTests(unittest.TestCase):
 
     def test_sdk_version_matches_setup_py(self):

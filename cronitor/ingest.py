@@ -7,6 +7,7 @@ blocked by the network and never see a transport error.
 """
 import atexit
 import contextlib
+import functools
 import gzip
 import json
 import logging
@@ -35,7 +36,8 @@ MAX_RETRY_AFTER = 60.0
 ATEXIT_FLUSH_TIMEOUT = 2.0
 # the server drops event items over 1 MB; oversized events are trimmed to this
 MAX_EVENT_BYTES = 900 * 1024
-TRIMMED_FRAMES = 20
+# frames kept per exception, tried in turn until the event fits
+TRIMMED_FRAMES = (20, 10, 5, 2, 1)
 
 EVENT_CONTENT_TYPE = 'application/json'
 FILTERED = '[Filtered]'
@@ -203,7 +205,7 @@ def event_bytes(event):
     ``cronitor.api_key`` and ``cronitor.ingest_key`` are replaced wherever they appear in it.
 
     An oversized event loses, until it fits: every frame's local variables, then its source context, then
-    ``extra``, then all but the last 20 frames of each exception.
+    ``extra``, then all but the last 20 frames of each exception, then all but the last 10, 5, 2 and 1.
     ``extra['_trimmed']`` says what was dropped. The caller's dict is not changed.
     """
     payload = json_bytes(event)
@@ -218,14 +220,15 @@ def event_bytes(event):
         return payload
     try:
         event = dict(event)
-        dropped = []
-        for note, trim in _EVENT_TRIMS:
+        dropped = {}
+        for step, note, trim in _EVENT_TRIMS:
             if not trim(event):
                 continue
-            dropped.append(note)
+            # a later step of the same kind replaces the note of the earlier one
+            dropped[step] = note
             extra = event.get('extra')
             extra = dict(extra) if isinstance(extra, dict) else {}
-            extra['_trimmed'] = '%s: event over %d KB' % ('; '.join(dropped), MAX_EVENT_BYTES // 1024)
+            extra['_trimmed'] = '%s: event over %d KB' % ('; '.join(dropped.values()), MAX_EVENT_BYTES // 1024)
             event['extra'] = extra
             payload = json_bytes(event)
             if len(payload) <= MAX_EVENT_BYTES:
@@ -299,21 +302,22 @@ def _drop_extra(event):
     return True
 
 
-def _keep_last_frames(event):
+def _keep_last_frames(count, event):
     cut = False
     for frames in _own_frames(event):
-        if len(frames) > TRIMMED_FRAMES:
-            del frames[:-TRIMMED_FRAMES]
+        if len(frames) > count:
+            del frames[:-count]
             cut = True
     return cut
 
 
+# (step, note for extra['_trimmed'], function that returns True when it removed something)
 _EVENT_TRIMS = (
-    ('local variables dropped', _drop_vars),
-    ('source context dropped', _drop_source_context),
-    ('extra dropped', _drop_extra),
-    ('frames cut to the last %d per exception' % TRIMMED_FRAMES, _keep_last_frames),
-)
+    ('vars', 'local variables dropped', _drop_vars),
+    ('context', 'source context dropped', _drop_source_context),
+    ('extra', 'extra dropped', _drop_extra),
+) + tuple(('frames', 'frames cut to the last %d per exception' % count, functools.partial(_keep_last_frames, count))
+          for count in TRIMMED_FRAMES)
 
 
 def event_envelope(payload, event_id, sent_at=None, dsn=None):

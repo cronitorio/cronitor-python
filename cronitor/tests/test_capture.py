@@ -527,12 +527,16 @@ class CaptureExceptionTests(CaptureTestCase):
         self.assertLessEqual(item_header['length'], 60000)
         values = event['exception']['values']
         self.assertEqual(len(values), 10)
+        # how many frames fit in 60000 bytes depends on the length of the path of this file, which
+        # every frame carries; that the event fits must not
+        counts = {len(value['stacktrace']['frames']) for value in values}
+        self.assertEqual(len(counts), 1)
+        self.assertIn(counts.pop(), (20, 10, 5))
         for value in values:
             frames = value['stacktrace']['frames']
-            self.assertEqual(len(frames), 20)
             self.assertEqual(frames[-1]['context_line'].strip(), "raise ValueError('bottom %d' % i)")
         self.assertTrue(event['extra']['_trimmed'].startswith(
-            'local variables dropped; source context dropped; extra dropped; frames cut to the last 20 per exception'))
+            'local variables dropped; source context dropped; extra dropped; frames cut to the last '))
 
 
 class CaptureMessageTests(CaptureTestCase):
