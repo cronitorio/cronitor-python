@@ -3,14 +3,17 @@ import importlib.util
 import io
 import json
 import logging
+import socket
 import sys
 import threading
 import unittest
 from unittest.mock import patch
 
+import requests
+
 import cronitor
 from cronitor import integrations
-from cronitor.tests.test_capture import CaptureTestCase
+from cronitor.tests.test_capture import ENVELOPE_DSN, CaptureTestCase
 
 HAS_DJANGO = importlib.util.find_spec('django') is not None
 HAS_FLASK = importlib.util.find_spec('flask') is not None
@@ -98,6 +101,64 @@ class LoggingTests(CaptureTestCase):
         self.assertEqual(message['breadcrumbs']['values'][-1]['message'], 'starting batch 17')
         self.assertEqual(exception['exception']['values'][-1]['mechanism'], {'type': 'logging', 'handled': True})
         self.assertEqual(exception['level'], 'error')
+
+
+class OwnTrafficTests(CaptureTestCase):
+    """What the SDK itself sends must not come back as breadcrumbs: its URLs hold the API key."""
+
+    API_KEY = 'SECRET-API-KEY-1234'
+
+    def test_a_retried_ping_leaves_no_log_breadcrumb(self):
+        from cronitor.monitor import retry_session
+        closed = socket.socket()
+        closed.bind(('127.0.0.1', 0))
+        port = closed.getsockname()[1]
+        closed.close()
+        cronitor.api_key = self.API_KEY
+        cronitor.ingest_url = 'http://127.0.0.1:%d' % port
+        app_log = logging.getLogger('app.jobs')
+        with patch.object(logging.Logger, 'callHandlers', logging.Logger.callHandlers), \
+                patch.object(cronitor.Monitor, '_req', retry_session(retries=1, backoff_factor=0)), \
+                patch.object(app_log, 'level', logging.INFO), patch.object(app_log, 'propagate', False), \
+                cronitor.scope.isolated():
+            integrations._install_logging()
+            app_log.info('job started')
+            with self.assertLogs('urllib3.connectionpool', 'WARNING') as retries:
+                with self.assertRaises(requests.exceptions.ConnectionError):
+                    cronitor.Monitor('nightly-import').ping(state='run')
+            cronitor.capture_message('after the ping')
+        # urllib3 did log the ping URL, with the key in it, on this thread
+        self.assertIn('/p/%s/nightly-import' % self.API_KEY, retries.output[0])
+        event = self.only_event()
+        self.assertEqual([(crumb['category'], crumb['message']) for crumb in event['breadcrumbs']['values']],
+                         [('app.jobs', 'job started')])
+
+    def test_api_key_and_ingest_key_are_removed_from_all_event_text(self):
+        cronitor.api_key = self.API_KEY
+        ping_url = 'https://cronitor.link/p/%s/nightly-import' % self.API_KEY
+        with cronitor.scope.isolated():
+            cronitor.add_breadcrumb(message='GET %s failed' % ping_url, category='app',
+                                    data={'url': ping_url, 'sent_with': cronitor.ingest_key})
+            cronitor.capture_message('could not ping %s (ingest key %s)' % (ping_url, cronitor.ingest_key),
+                                     tags={'last_url': ping_url}, extra={'attempts': [ping_url]})
+            try:
+                raise ConnectionError('Max retries exceeded with url: /p/%s/nightly-import' % self.API_KEY)
+            except ConnectionError as e:
+                cronitor.capture_exception(e)
+        self.assertTrue(cronitor.flush(2.0))
+        for request in self.send.calls:
+            header, items = request.envelope
+            self.assertEqual(header['dsn'], ENVELOPE_DSN)          # the envelope still authenticates
+            text = json.dumps(items)
+            self.assertNotIn(self.API_KEY, text)
+            self.assertNotIn(cronitor.ingest_key, text)
+        message, exception = self.send.events()
+        self.assertEqual(message['message']['formatted'],
+                         'could not ping https://cronitor.link/p/[Filtered]/nightly-import (ingest key [Filtered])')
+        self.assertEqual(message['breadcrumbs']['values'][0]['data'],
+                         {'url': 'https://cronitor.link/p/[Filtered]/nightly-import', 'sent_with': '[Filtered]'})
+        self.assertEqual(exception['exception']['values'][0]['value'],
+                         'Max retries exceeded with url: /p/[Filtered]/nightly-import')
 
 
 @unittest.skipUnless(HAS_DJANGO, 'django is not installed')

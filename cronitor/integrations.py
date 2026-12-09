@@ -53,7 +53,8 @@ def _importable(name):
 
 
 def _ours():
-    return threading.current_thread().name == INGEST_THREAD or getattr(_local, 'busy', False)
+    return (threading.current_thread().name == INGEST_THREAD or getattr(_local, 'busy', False)
+            or ingest.in_own_request())
 
 
 def _ignored_logger(name):
@@ -181,7 +182,7 @@ def _install_httplib():
                 port = '' if self.port in (None, default) else ':%s' % self.port
                 full = '%s://%s%s%s' % (scheme, self.host, port, url)
             full = full.split('?', 1)[0]
-            if not _telemetry(full):
+            if not _telemetry(full) and not _ours():
                 self._cronitor_request = (method, full)
         except Exception:
             pass

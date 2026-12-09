@@ -8,15 +8,23 @@ from yaml.loader import SafeLoader
 
 
 import cronitor
-from .ingest import base_url, ingest_timeout
+from .ingest import base_url, ingest_timeout, own_request
 from urllib3.util.retry import Retry
 from requests.adapters import HTTPAdapter
 
 logger = logging.getLogger(__name__)
 
 # https://stackoverflow.com/questions/49121365/implementing-retry-for-requests-in-python
+class _OwnSession(requests.Session):
+    """A session for the SDK's own requests: nothing about them is recorded as a breadcrumb."""
+
+    def request(self, *args, **kwargs):
+        with own_request():
+            return super().request(*args, **kwargs)
+
+
 def retry_session(retries, session=None, backoff_factor=0.3):
-    session = session or requests.Session()
+    session = session or _OwnSession()
     retry = Retry(
         total=retries,
         read=retries,
@@ -146,11 +154,12 @@ class Monitor(object):
         self._data = Struct(**data)
 
     def delete(self):
-        resp = requests.delete(
-                    self._monitor_api_url(self.key),
-                    auth=(self.api_key, ''),
-                    headers=self._headers,
-                    timeout=10)
+        with own_request():
+            resp = requests.delete(
+                        self._monitor_api_url(self.key),
+                        auth=(self.api_key, ''),
+                        headers=self._headers,
+                        timeout=10)
 
         if resp.status_code == 204:
             return True
@@ -195,10 +204,11 @@ class Monitor(object):
         if not self.api_key:
             raise cronitor.AuthenticationError('No api_key detected. Set cronitor.api_key or initialize Monitor with kwarg.')
 
-        resp = requests.get(self._monitor_api_url(self.key),
-                            timeout=10,
-                            auth=(self.api_key, ''),
-                            headers=dict(self._headers, **{'Content-Type': 'application/json', 'Cronitor-Version': self.api_verion}))
+        with own_request():
+            resp = requests.get(self._monitor_api_url(self.key),
+                                timeout=10,
+                                auth=(self.api_key, ''),
+                                headers=dict(self._headers, **{'Content-Type': 'application/json', 'Cronitor-Version': self.api_verion}))
 
         if resp.status_code == 404:
             raise cronitor.MonitorNotFound("Monitor '%s' not found" % self.key)

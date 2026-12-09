@@ -6,6 +6,7 @@ Sending happens on one daemon thread with a bounded queue, so callers are never
 blocked by the network and never see a transport error.
 """
 import atexit
+import contextlib
 import gzip
 import json
 import logging
@@ -37,8 +38,31 @@ MAX_EVENT_BYTES = 900 * 1024
 TRIMMED_FRAMES = 20
 
 EVENT_CONTENT_TYPE = 'application/json'
+FILTERED = '[Filtered]'
+# shorter values are not treated as keys: replacing them would only garble events
+MIN_KEY_LENGTH = 8
 
 _start_lock = threading.Lock()
+_own = threading.local()
+
+
+@contextlib.contextmanager
+def own_request():
+    """Marks this thread as busy with a request of the SDK itself (a ping, an API call, an envelope).
+
+    The integrations record nothing meanwhile: the URL of such a request holds the API key, and
+    HTTP libraries log it (urllib3 logs every retry with the path).
+    """
+    depth = getattr(_own, 'depth', 0)
+    _own.depth = depth + 1
+    try:
+        yield
+    finally:
+        _own.depth = depth
+
+
+def in_own_request():
+    return getattr(_own, 'depth', 0) > 0
 
 
 def _reset_after_fork():
@@ -176,11 +200,20 @@ def serialize_envelope(headers, items):
 def event_bytes(event):
     """The event as JSON bytes, trimmed to at most MAX_EVENT_BYTES when possible.
 
+    ``cronitor.api_key`` and ``cronitor.ingest_key`` are replaced wherever they appear in it.
+
     An oversized event loses, until it fits: every frame's local variables, then its source context, then
     ``extra``, then all but the last 20 frames of each exception.
     ``extra['_trimmed']`` says what was dropped. The caller's dict is not changed.
     """
     payload = json_bytes(event)
+    try:
+        keys = [key for key in _configured_keys() if key.encode('utf-8') in payload]
+        if keys:
+            event = _without_keys(json.loads(payload.decode('utf-8')), keys)
+            payload = json_bytes(event)
+    except Exception as e:
+        logger.warning('Cronitor could not check an event for its own keys: %s', e)
     if len(payload) <= MAX_EVENT_BYTES:
         return payload
     try:
@@ -200,6 +233,25 @@ def event_bytes(event):
     except Exception as e:
         logger.warning('Cronitor could not trim an oversized event: %s', e)
     return payload
+
+
+def _configured_keys():
+    return [key for key in (cronitor.api_key, cronitor.ingest_key)
+            if isinstance(key, str) and len(key) >= MIN_KEY_LENGTH]
+
+
+def _without_keys(value, keys):
+    """``value`` with the API key and the ingest key replaced in every string. The last line of
+    defence: a key can reach a breadcrumb, a message or an exception text inside a logged URL."""
+    if isinstance(value, str):
+        for key in keys:
+            value = value.replace(key, FILTERED)
+        return value
+    if isinstance(value, dict):
+        return {_without_keys(name, keys): _without_keys(item, keys) for name, item in value.items()}
+    if isinstance(value, list):
+        return [_without_keys(item, keys) for item in value]
+    return value
 
 
 def _own_frames(event):
