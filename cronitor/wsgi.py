@@ -17,7 +17,14 @@ class CronitorWSGIMiddleware(object):
             except Exception as e:
                 capture._capture_exception(e, mechanism=self.mechanism, handled=False)
                 raise
+        if isinstance(result, (list, tuple, bytes)) or _is_file_wrapper(result, environ):
+            return result
         return _ScopedResponse(result, request_scope, self.mechanism)
+
+
+def _is_file_wrapper(result, environ):
+    wrapper = environ.get('wsgi.file_wrapper')
+    return isinstance(wrapper, type) and isinstance(result, wrapper)
 
 
 class _ScopedResponse(object):
@@ -41,11 +48,11 @@ class _ScopedResponse(object):
         close = getattr(self._result, 'close', None)
         if close is not None:
             with scope.use(self._scope):
-                self._step(lambda _: close(), None)
+                self._step(close)
 
-    def _step(self, func, arg):
+    def _step(self, func, *args):
         try:
-            return func(arg)
+            return func(*args)
         except StopIteration:
             raise
         except Exception as e:

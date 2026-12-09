@@ -114,6 +114,7 @@ def enter(request_scope):
     return _current.set(request_scope)
 
 
+@_never_raises
 def leave(token):
     _current.reset(token)
 

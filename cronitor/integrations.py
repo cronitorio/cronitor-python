@@ -1,6 +1,7 @@
 """Automatic capture installed by ``cronitor.init()``: uncaught exceptions in the main
 thread and in other threads, log records, and outbound HTTP breadcrumbs."""
 import http.client
+import importlib
 import logging
 import sys
 import threading
@@ -12,6 +13,7 @@ _installed = set()
 _local = threading.local()
 INGEST_THREAD = 'cronitor-ingest'
 MAX_LOG_PARAMS = 20
+logger = logging.getLogger('cronitor')
 ignored_loggers = {'cronitor'}
 
 
@@ -21,20 +23,25 @@ def install(django=None):
     _install_once('logging', _install_logging)
     _install_once('httplib', _install_httplib)
     if django or (django is None and _importable('django')):
-        from . import django as django_integration
-        _install_once('django', django_integration.install)
-    if _importable('flask'):
-        from . import flask as flask_integration
-        _install_once('flask', flask_integration.install)
-    if _importable('starlette'):
-        from . import starlette as starlette_integration
-        _install_once('starlette', starlette_integration.install)
+        _install_framework('django', 'django')
+    for name in ('flask', 'starlette'):
+        if _importable(name):
+            _install_framework(name, name)
 
 
 def _install_once(name, installer):
     if name not in _installed:
         installer()
         _installed.add(name)
+
+
+def _install_framework(name, module):
+    """Install ``cronitor.<module>`` once; a framework that fails to import is skipped, not raised."""
+    try:
+        integration = importlib.import_module('cronitor.' + module)
+        _install_once(name, integration.install)
+    except Exception:
+        logger.warning('cronitor: the %s integration was not installed', name, exc_info=True)
 
 
 def _importable(name):

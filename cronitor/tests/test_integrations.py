@@ -163,7 +163,7 @@ class FlaskTests(CaptureTestCase):
             flask.request.form.get('amount')
             raise ValueError('declined')
 
-        with patch.object(flask.Flask, '__call__', flask.Flask.__call__):
+        with patch.object(flask.Flask, 'wsgi_app', flask.Flask.wsgi_app):
             flask_integration.install()
             try:
                 app.test_client().post('/orders/123/checkout', data={'amount': '5', 'password': 'pw'},
@@ -201,7 +201,7 @@ class FastAPITests(CaptureTestCase):
         with patch.object(Starlette, '__call__', Starlette.__call__):
             starlette_integration.install()
             TestClient(app, raise_server_exceptions=False).post(
-                '/orders/123?coupon=FALL', json={'amount': 5, 'password': 'pw'},
+                '/orders/123?coupon=FALL', json={'amount': 5, 'payer': {'api_key': 'k', 'numbers': ['4242424242424242']}},
                 headers={'Cookie': 'sessionid=abc', 'X-Forwarded-For': '203.0.113.9'})
         event = self.only_event()
         self.assertEqual(event['exception']['values'][-1]['mechanism'], {'type': 'starlette', 'handled': False})
@@ -209,7 +209,7 @@ class FastAPITests(CaptureTestCase):
         self.assertEqual(event['tags'], {'order': '123'})
         self.assertEqual((event['request']['url'], event['request']['query_string']),
                          ('http://testserver/orders/123', 'coupon=FALL'))
-        self.assertEqual(event['request']['data'], {'amount': 5, 'password': '[Filtered]'})
+        self.assertEqual(event['request']['data'], {'amount': 5, 'payer': {'api_key': '[Filtered]', 'numbers': ['[Filtered]']}})
         for header in ('cookie', 'x-forwarded-for'):
             self.assertEqual(event['request']['headers'][header], '[Filtered]')
         self.assertNotIn('user', event)

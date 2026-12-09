@@ -19,8 +19,10 @@ class CronitorASGIMiddleware(object):
         if asgi_scope.get('type') not in ('http', 'websocket'):
             return await self.app(asgi_scope, receive, send)
         body = _BodyRecorder(receive, asgi_scope)
+        root_path = asgi_scope.get('root_path', '')
         with scope.isolated() as request_scope:
-            request_scope.processors.append(lambda event: add_request(event, asgi_scope, self.transaction, body))
+            request_scope.processors.append(
+                lambda event: add_request(event, asgi_scope, self.transaction, body, root_path))
             try:
                 return await self.app(asgi_scope, body.receive, send)
             except Exception as e:
@@ -71,12 +73,15 @@ def request_url(asgi_scope, headers):
     if not host:
         server = asgi_scope.get('server') or ('', None)
         host = server[0] if server[1] in (None, 80, 443) else '%s:%s' % server
-    return '%s://%s%s%s' % (scheme, host, asgi_scope.get('root_path', ''), asgi_scope.get('path', ''))
+    root_path, path = asgi_scope.get('root_path', ''), asgi_scope.get('path', '')
+    if not path.startswith(root_path):
+        path = root_path + path
+    return '%s://%s%s' % (scheme, host, path)
 
 
-def add_request(event, asgi_scope, transaction=None, body=None):
+def add_request(event, asgi_scope, transaction=None, body=None, root_path=''):
     try:
-        name = transaction(asgi_scope) if transaction else None
+        name = transaction(asgi_scope, root_path) if transaction else None
         if name:
             event.setdefault('transaction', name)
         raw = dict(_headers(asgi_scope))

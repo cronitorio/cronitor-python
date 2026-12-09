@@ -116,7 +116,8 @@ def request_data(request):
     meta = request.META
     data = web.request('%s://%s%s' % (request.scheme, _host(request), request.path), request.method,
                        meta.get('QUERY_STRING', ''), request.headers.items(), meta.get('HTTP_COOKIE'),
-                       meta.get('REMOTE_ADDR'), {key: meta[key] for key in ('SERVER_NAME', 'SERVER_PORT') if key in meta})
+                       meta.get('REMOTE_ADDR'), {key: meta[key] for key in ('SERVER_NAME', 'SERVER_PORT') if key in meta},
+                       cookie_values=request.COOKIES if cronitor.send_default_pii else None)
     post = request.__dict__.get('_post')
     if post:
         data['data'] = web.scrubbed({key: post.get(key) for key in post.keys()})

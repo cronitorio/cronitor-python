@@ -28,6 +28,11 @@ async def _call_app(starlette_call, app, asgi_scope, receive, send):
 capture.hide_frames(_call_app)
 
 
-def _route_path(asgi_scope):
-    route = asgi_scope.get('route')
-    return getattr(route, 'path', None)
+def _route_path(asgi_scope, app_root_path=''):
+    path = getattr(asgi_scope.get('route'), 'path', None)
+    if path is None:
+        return None
+    mount_prefix = asgi_scope.get('root_path', '')
+    if mount_prefix.startswith(app_root_path):
+        mount_prefix = mount_prefix[len(app_root_path):]
+    return mount_prefix + path

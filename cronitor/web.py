@@ -8,6 +8,7 @@ ALWAYS_FILTERED_HEADERS = frozenset(('authorization', 'proxy-authorization', 'co
 IP_HEADERS = frozenset(('x-forwarded-for', 'x-real-ip', 'forwarded', 'cf-connecting-ip', 'true-client-ip', 'x-client-ip',
                         'x-cluster-client-ip'))
 MAX_BODY_FIELDS = 100
+MAX_BODY_DEPTH = 10
 
 
 def headers(pairs):
@@ -23,9 +24,20 @@ def headers(pairs):
     return result
 
 
-def scrubbed(values):
-    return {key: capture.FILTERED if capture.is_sensitive(key) else value
-            for key, value in list(values.items())[:MAX_BODY_FIELDS]}
+def scrubbed(value, depth=0):
+    """``value`` with sensitive keys and card numbers replaced, at any depth."""
+    if isinstance(value, dict):
+        if depth >= MAX_BODY_DEPTH:
+            return capture.FILTERED
+        return {key: capture.FILTERED if capture.is_sensitive(key) else scrubbed(item, depth + 1)
+                for key, item in list(value.items())[:MAX_BODY_FIELDS]}
+    if isinstance(value, (list, tuple)):
+        if depth >= MAX_BODY_DEPTH:
+            return capture.FILTERED
+        return [scrubbed(item, depth + 1) for item in value[:MAX_BODY_FIELDS]]
+    if isinstance(value, str) and capture._is_card_number(value.strip()):
+        return capture.FILTERED
+    return value
 
 
 def cookies(header):
@@ -37,27 +49,39 @@ def cookies(header):
     return scrubbed({name: morsel.value for name, morsel in jar.items()})
 
 
+_IDENTITY_FIELDS = ('id', 'username', 'email')
+
+
 def client_ip(forwarded_for, remote_addr):
     if forwarded_for:
         return forwarded_for.split(',')[0].strip()
     return remote_addr or None
 
 
-def request(url, method, query_string, header_pairs, cookie_header=None, remote_addr=None, env=None):
+def request(url, method, query_string, header_pairs, cookie_header=None, remote_addr=None, env=None,
+            cookie_values=None):
     """The event ``request`` dict. Cookies and the client address only with ``send_default_pii``."""
     data = {'url': url, 'method': method, 'query_string': query_string, 'headers': headers(header_pairs),
             'env': dict(env or {})}
     if cronitor.send_default_pii:
         if remote_addr:
             data['env']['REMOTE_ADDR'] = remote_addr
-        if cookie_header:
+        if cookie_values is not None:
+            data['cookies'] = scrubbed(dict(cookie_values))
+        elif cookie_header:
             data['cookies'] = cookies(cookie_header)
     return data
 
 
 def set_user(event, user, forwarded_for=None, remote_addr=None):
-    """Add ``user`` (a dict, possibly empty) and the client IP, only with ``send_default_pii``."""
-    if not cronitor.send_default_pii or 'user' in event:
+    """Add ``user`` (a dict, possibly empty) and the client IP, only with ``send_default_pii``.
+    A user that is only an IP address, from an outer layer, gains the identity."""
+    if not cronitor.send_default_pii:
+        return
+    current = event.get('user')
+    if current:
+        if user and isinstance(current, dict) and not any(current.get(field) for field in _IDENTITY_FIELDS):
+            event['user'] = dict(current, **user)
         return
     user = dict(user or {})
     ip = client_ip(forwarded_for, remote_addr)
