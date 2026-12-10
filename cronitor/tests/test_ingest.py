@@ -15,7 +15,7 @@ from cronitor.tests.envelope_parser import FakeResponse, RecordingSend, parse_en
 from cronitor.tests.local_server import LocalServer
 
 FAKE_INGEST_KEY = 'ingest_key_1234'
-ENVELOPE_DSN = 'https://%s@cronitor.link/1' % FAKE_INGEST_KEY
+ENVELOPE_DSN = 'https://%s@ingest.monitor.io/1' % FAKE_INGEST_KEY
 FAKE_API_KEY = 'rest-api-key'
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 RFC3339_UTC = re.compile(r'^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z$')
@@ -42,7 +42,7 @@ class CredentialsTests(unittest.TestCase):
     def test_credentials_from_key(self):
         self.assertEqual(
             ingest.credentials_from_key('ing_abc123'),
-            ('ing_abc123', 'https://cronitor.link/e', 'https://ing_abc123@cronitor.link/1'),
+            ('ing_abc123', 'https://ingest.monitor.io/e', 'https://ing_abc123@ingest.monitor.io/1'),
         )
         self.assertEqual(
             ingest.credentials_from_key('dev_key', 'http://localhost:9100'),
@@ -225,7 +225,7 @@ class UrlTests(unittest.TestCase):
     def test_default_ping_url(self):
         cronitor.ingest_url = ingest.DEFAULT_INGEST_URL
         monitor = cronitor.Monitor('my-job', api_key='abc')
-        self.assertEqual(monitor._ping_api_url(), 'https://cronitor.link/p/abc/my-job')
+        self.assertEqual(monitor._ping_api_url(), 'https://ingest.monitor.io/p/abc/my-job')
 
     def test_ingest_url_setting_moves_pings(self):
         cronitor.ingest_url = 'http://localhost:9100/'
@@ -321,7 +321,7 @@ class TransportTests(unittest.TestCase):
         self.assertTrue(self.transport.flush(2.0))
         self.assertEqual(len(self.send.calls), 1)
         call = self.send.calls[0]
-        self.assertEqual(call.url, 'https://cronitor.link/e')
+        self.assertEqual(call.url, 'https://ingest.monitor.io/e')
         self.assertEqual(call.timeout, 5)
         self.assertEqual(call.headers, {
             'Content-Type': 'application/x-sentry-envelope',
@@ -352,7 +352,7 @@ class TransportTests(unittest.TestCase):
         self.transport.submit_event(_event())
         self.transport.flush(2.0)
         self.assertIn('sentry_key=other_key,', self.send.calls[0].headers['X-Sentry-Auth'])
-        self.assertEqual(self.send.calls[0].url, 'https://cronitor.link/e')
+        self.assertEqual(self.send.calls[0].url, 'https://ingest.monitor.io/e')
         self.assertIn('sentry_key=local_key,', self.send.calls[1].headers['X-Sentry-Auth'])
         self.assertEqual(self.send.calls[1].url, 'http://localhost:9100/e')
 

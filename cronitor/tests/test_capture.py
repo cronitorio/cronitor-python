@@ -23,7 +23,7 @@ from cronitor import capture, ingest
 from cronitor.tests.envelope_parser import RecordingSend
 
 FAKE_INGEST_KEY = 'capture_ingest_key_1234'
-ENVELOPE_DSN = 'https://%s@cronitor.link/1' % FAKE_INGEST_KEY
+ENVELOPE_DSN = 'https://%s@ingest.monitor.io/1' % FAKE_INGEST_KEY
 HEX32 = re.compile(r'^[0-9a-f]{32}$')
 RFC3339_UTC = re.compile(r'^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z$')
 FRAME_KEYS = {'filename', 'abs_path', 'function', 'module', 'lineno',

@@ -38,8 +38,8 @@ unbind_after_task = None
 BINDING_ATTRIBUTE = 'cronitor_capture_binding'
 # where a task's request keeps the token of its own scope
 SCOPE_ATTRIBUTE = 'cronitor_scope'
-# set once this process has said that pings are off for want of an API key
-_said_no_api_key = False
+# what this process has said is off for want of a key
+_said = set()
 
 
 def get_headers_from_task(task):  # type: (celery.Task) -> Dict
@@ -49,24 +49,30 @@ def get_headers_from_task(task):  # type: (celery.Task) -> Dict
     return headers
 
 
-def _has_api_key():  # type: () -> bool
-    """Whether pings and monitor sync are on: an API key is set now (it can be set after initialize()).
+def _say_once(message):  # type: (str) -> None
+    if message not in _said:
+        _said.add(message)
+        logger.debug(message)
 
-    Error tracking alone needs only an ingest key, so without an API key this says so once, at DEBUG,
-    instead of an error line for every ping."""
-    global _said_no_api_key
+
+def _can_sync():  # type: () -> bool
+    """Whether monitor sync is on: an API key is set now (it can be set after initialize()).
+
+    Pings and error tracking need only an ingest key, so without an API key this says so once, at DEBUG."""
     if cronitor.api_key:
         return True
-    if not _said_no_api_key:
-        _said_no_api_key = True
-        logger.debug("[Cronitor] no API key is set: Celery task pings and monitor sync are off "
-                     "(set cronitor.api_key to turn them on)")
+    _say_once("[Cronitor] no API key is set: monitor sync is off (set cronitor.api_key to turn it on)")
     return False
 
 
 def _ping(monitor, **params):  # type: (Monitor, Dict) -> None
-    if _has_api_key():
+    """Ping when a key to ping with is set now. Without one this says so once, at DEBUG, instead of
+    an error line for every ping."""
+    if cronitor.api_key or cronitor.ingest_key:
         monitor.ping(**params)
+    else:
+        _say_once("[Cronitor] no API key or ingest key is set: Celery task pings are off "
+                  "(set cronitor.api_key or cronitor.ingest_key to turn them on)")
 
 
 def initialize(app, celerybeat_only=False, api_key=None):  # type: (celery.Celery, bool, Optional[str]) -> None
@@ -89,7 +95,7 @@ def initialize(app, celerybeat_only=False, api_key=None):  # type: (celery.Celer
         beat_init.disconnect(celerybeat_startup, dispatch_uid=1)
 
         # without an API key there is nothing to sync: leave the schedule and beat as they are
-        if not _has_api_key():
+        if not _can_sync():
             return
 
         # Must use the cached_property from scheduler so as not to re-open the shelve database
