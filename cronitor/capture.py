@@ -414,8 +414,11 @@ _SEQUENCE_BRACKETS = {list: ('[', ']'), tuple: ('(', ')'), set: ('{', '}'), froz
 _FUNCTION_TYPES = (types.FunctionType, types.BuiltinFunctionType, types.MethodType)
 _CLIENT_ADDRESS_KEYS = frozenset(('remote_addr', 'client_ip', 'ip_address'))
 _CREDENTIALS = re.compile(r'\b(?:bearer|basic)\s+[A-Za-z0-9._~+/=-]{8,}', re.IGNORECASE)
-_SENSITIVE_PAIR = re.compile(
-    r'''((?:[\w.-]*(?:%s)[\w.-]*)["']?\s*[:=]\s*["']?)[^"'&\s,;{}]+''' % '|'.join(SENSITIVE_KEYS), re.IGNORECASE)
+# The start of a ``name=value`` or ``"name": "value"`` pair: a name, then ``=`` or ``:``. A name is only
+# tried where no name character comes before it, so each run of name characters is read once and the
+# pattern is linear in the text. The value is matched apart from it, and only for a sensitive name.
+_PAIR_NAME = re.compile(r'''(?<![\w.-])([\w.-]+)["']?\s*[:=]\s*["']?''')
+_PAIR_VALUE = re.compile(r'''[^"'&\s,;{}]+''')
 
 
 def _frame_vars(frame):
@@ -531,8 +534,23 @@ def _request_marker(value):
 def scrub_text(text):
     """``text`` with credentials (``Bearer ...``) and the values of sensitive ``name=value`` or
     ``"name": "value"`` pairs replaced, for strings that hold a raw header, query string or body."""
-    text = _CREDENTIALS.sub(FILTERED, text)
-    return _SENSITIVE_PAIR.sub(lambda match: match.group(1) + FILTERED, text)
+    return _scrub_pairs(_CREDENTIALS.sub(FILTERED, text))
+
+
+def _scrub_pairs(text):
+    parts, done = [], 0
+    for match in _PAIR_NAME.finditer(text):
+        # a pair that starts inside a value that was just replaced is gone with it
+        if match.start() < done or not is_sensitive(match.group(1)):
+            continue
+        value = _PAIR_VALUE.match(text, match.end())
+        if value is not None:
+            parts.extend((text[done:match.end()], FILTERED))
+            done = value.end()
+    if not parts:
+        return text
+    parts.append(text[done:])
+    return ''.join(parts)
 
 
 def _is_card_number(text):
