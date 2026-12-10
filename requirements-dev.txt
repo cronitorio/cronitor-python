@@ -1,0 +1,8 @@
+# Test tooling for CI and local runs, pinned so a new release cannot break CI without a change here:
+#   pip install -r requirements.txt -r requirements-dev.txt
+# pytest 8.3 is the last line that runs on Python 3.8, pytest 8.4 the last on 3.9.
+pytest==9.2.0; python_version >= "3.10"
+pytest==8.4.2; python_version == "3.9"
+pytest==8.3.5; python_version < "3.9"
+# only used by the random-order CI job; every other run passes -p no:randomly
+pytest-randomly==5.1.0; python_version >= "3.11"

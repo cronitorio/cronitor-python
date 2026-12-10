@@ -105,7 +105,19 @@ def use(request_scope):
     try:
         yield request_scope
     finally:
+        _restore(token, request_scope)
+
+
+def _restore(token, request_scope):
+    try:
         _current.reset(token)
+    except (ValueError, RuntimeError):
+        # The block is being left in another context than it was entered in: a generator
+        # finished on another thread, or the two halves of a FastAPI ``yield`` dependency.
+        # The token is of no use here, and raising would fail the caller's request.
+        if _current.get() is request_scope:
+            previous = token.old_value
+            _current.set(None if previous is contextvars.Token.MISSING else previous)
 
 
 def isolated():

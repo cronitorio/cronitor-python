@@ -8,15 +8,23 @@ from yaml.loader import SafeLoader
 
 
 import cronitor
-from .ingest import base_url, ingest_timeout
+from .ingest import base_url, ingest_timeout, own_request, remember_key
 from urllib3.util.retry import Retry
 from requests.adapters import HTTPAdapter
 
 logger = logging.getLogger(__name__)
 
 # https://stackoverflow.com/questions/49121365/implementing-retry-for-requests-in-python
+class _OwnSession(requests.Session):
+    """A session for the SDK's own requests: nothing about them is recorded as a breadcrumb."""
+
+    def request(self, *args, **kwargs):
+        with own_request():
+            return super().request(*args, **kwargs)
+
+
 def retry_session(retries, session=None, backoff_factor=0.3):
-    session = session or requests.Session()
+    session = session or _OwnSession()
     retry = Retry(
         total=retries,
         read=retries,
@@ -119,6 +127,8 @@ class Monitor(object):
     def __init__(self, key, api_key=None, api_version=None, env=None):
         self.key = key
         self.api_key = api_key or cronitor.api_key
+        # a key of its own must not reach an event inside the text of a failed ping, see ingest.remember_key
+        remember_key(self.api_key)
         self.api_verion = api_version or cronitor.api_version
         self.env = env or cronitor.environment
         self._data = None
@@ -146,11 +156,12 @@ class Monitor(object):
         self._data = Struct(**data)
 
     def delete(self):
-        resp = requests.delete(
-                    self._monitor_api_url(self.key),
-                    auth=(self.api_key, ''),
-                    headers=self._headers,
-                    timeout=10)
+        with own_request():
+            resp = requests.delete(
+                        self._monitor_api_url(self.key),
+                        auth=(self.api_key, ''),
+                        headers=self._headers,
+                        timeout=10)
 
         if resp.status_code == 204:
             return True
@@ -195,10 +206,11 @@ class Monitor(object):
         if not self.api_key:
             raise cronitor.AuthenticationError('No api_key detected. Set cronitor.api_key or initialize Monitor with kwarg.')
 
-        resp = requests.get(self._monitor_api_url(self.key),
-                            timeout=10,
-                            auth=(self.api_key, ''),
-                            headers=dict(self._headers, **{'Content-Type': 'application/json', 'Cronitor-Version': self.api_verion}))
+        with own_request():
+            resp = requests.get(self._monitor_api_url(self.key),
+                                timeout=10,
+                                auth=(self.api_key, ''),
+                                headers=dict(self._headers, **{'Content-Type': 'application/json', 'Cronitor-Version': self.api_verion}))
 
         if resp.status_code == 404:
             raise cronitor.MonitorNotFound("Monitor '%s' not found" % self.key)
@@ -211,7 +223,7 @@ class Monitor(object):
 
         return {
             'state': params.get('state', None),
-            'message': params.get('message', None),
+            'message': _ping_message(params.get('message', None)),
             'series': params.get('series', None),
             'host': params.get('host', os.getenv('COMPUTERNAME', None)),
             'metric': metrics,
@@ -220,6 +232,7 @@ class Monitor(object):
         }
 
     def _ping_api_url(self):
+        remember_key(self.api_key)      # again: api_key can be assigned after __init__
         return "{}/p/{}/{}".format(base_url(), self.api_key, self.key)
 
     @classmethod
@@ -306,6 +319,22 @@ class Monitor(object):
     def _monitor_api_url(cls, key=None):
         if not key: return "https://cronitor.io/api/monitors"
         return "https://cronitor.io/api/monitors/{}".format(key)
+
+def _ping_message(message):
+    """The message of a ping as it is sent: its text with credentials replaced, as in the text of an event.
+
+    It is often the text of an exception or what a job returned (``@cronitor.job``, the Celery
+    integration); one that the application passes to ``ping()`` takes the same path. An exception is
+    sent as its text, which is what the request would make of it. A number, bytes and a list are left
+    as they are, and so are e-mail and IP addresses in the text.
+    """
+    if isinstance(message, BaseException):
+        message = str(message)
+    if not isinstance(message, str):
+        return message
+    from .capture import scrub_text
+    return scrub_text(message)
+
 
 def _prepare_payload(monitors, rollback=False, request_format=JSON):
     ret = {}

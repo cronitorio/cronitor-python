@@ -19,6 +19,8 @@ In this guide:
 pip install cronitor
 ```
 
+Requires Python 3.8 or newer.
+
 ## Monitoring Background Jobs
 
 #### Celery Auto-Discover
@@ -66,7 +68,7 @@ cronitor.celery.initialize(app, api_key="apiKey123", celerybeat_only=True)
 
 #### Manual Integration
 
-The `@cronitor.job` is a lightweight way to monitor any background task regardless of how it is executed. It will send telemetry events before calling your function and after it exits. If your function raises an exception a `fail` event will be sent (and the exception re-raised).
+The `@cronitor.job` is a lightweight way to monitor any background task regardless of how it is executed. It will send telemetry events before calling your function and after it exits. If your function raises an exception a `fail` event will be sent (and the exception re-raised). The text of the exception is the message of that event, and what the function returns is the message of the `complete` event; credentials in either are replaced first (see Privacy).
 
 ```python
 import cronitor
@@ -131,7 +133,7 @@ monitor.ping(
 
 ## Error Tracking
 
-Cronitor captures exceptions and messages natively with no extra dependency and sends them from a background thread, so your application is never slowed down or interrupted by the network: requests time out after `cronitor.ingest_timeout` seconds (default 5), and nothing is ever raised to your code. A send that fails is logged as a warning once; later failures are not logged until a send succeeds.
+Cronitor captures exceptions and messages natively with no extra dependency and sends them from a background thread, so your application is never slowed down or interrupted by the network: requests time out after `cronitor.ingest_timeout` seconds (default 5), and nothing is ever raised to your code. A send that fails is logged as a warning once; later failures are not logged until a send succeeds. A redirect from the ingest host is never followed, so the ingest key and the event are only ever sent to the host you configured; it counts as a failed send.
 
 Configure `cronitor.ingest_key` (or the `CRONITOR_INGEST_KEY` environment variable) using the ingest key from an Error App created in the Cronitor dashboard or via `cronitor.ErrorApp.create(...)`. `cronitor.ingest_url` is optional and defaults to `https://cronitor.link`. It is the host for both telemetry pings and error events, so setting it once moves both. EU accounts set it to `https://eu.cronitor.link`:
 
@@ -161,12 +163,14 @@ cronitor.init(
 After `init()`:
 
 - An exception that nothing catches, in the main thread or any other thread, is sent as unhandled (`sys.excepthook`, `threading.excepthook`).
-- Log records at `ERROR` and above are sent as events with the logger name and the message template and arguments, and with the exception when the record has one (`logger.exception`). Records at `INFO` and above are kept as breadcrumbs. Change the thresholds with `log_event_level` and `log_breadcrumb_level` (`None` turns either off). The SDK's own `cronitor` loggers are ignored.
+- Log records at `ERROR` and above are sent as events with the logger name and the message template and arguments, and with the exception when the record has one (`logger.exception`). Records at `INFO` and above are kept as breadcrumbs. Change the thresholds with `log_event_level` and `log_breadcrumb_level` (`None` turns either off). Without `send_default_pii`, e-mail and IP addresses in this text are masked (see Privacy). The SDK's own `cronitor` loggers are ignored, and so is everything other libraries log while the SDK itself is on the network (`urllib3` logs the URL of a retried ping, which holds your API key).
 - Outbound HTTP requests made with `http.client` (and so `requests`, `urllib3` and `urllib`) are kept as breadcrumbs with the method, URL without the query string, and status.
-- When Django is importable, every request runs in its own scope and an exception that escapes a view is sent as unhandled with the request (URL, method, query string, headers, and form fields the app has already read) and the URL route as the transaction, for example `/orders/{order_id}/checkout`, including errors raised while a `StreamingHttpResponse` is sent. SQL queries are kept as breadcrumbs, without their parameters. Pass `django=False` to skip it.
-- When Flask is importable, the same happens for every Flask app, with the endpoint name as the transaction (for example `checkout`) and the form or JSON body the app has already parsed.
-- When Starlette or FastAPI is importable, every app runs in its own scope and an exception that escapes a route is sent as unhandled with the request, the JSON or form body the app read (up to 10 KB), and the route path as the transaction, for example `/orders/{order_id}`.
+- When Django is importable, every request runs in its own scope and an exception that escapes a view is sent as unhandled with the request (URL, method, headers and the names of the query string parameters; with `send_default_pii=True` also their values and the form fields the view has already read) and the URL route as the transaction, for example `/orders/{order_id}/checkout`, including errors raised while a `StreamingHttpResponse` is sent, under WSGI and ASGI, from a sync or an async iterator (a `FileResponse` is left untouched, so the server can still send the file itself). SQL queries are kept as breadcrumbs, without their parameters and with every literal in the statement replaced (`WHERE email = ? AND age > ?`, see Privacy). Pass `django=False` to skip it.
+- When Flask is importable, the same happens for every Flask app, with the endpoint name as the transaction (for example `checkout`) and, only with `send_default_pii=True`, the form or JSON body the app has already parsed. An app whose `wsgi_app` you wrapped in middleware such as `ProxyFix` is covered too, whether you wrapped it before or after `init()`. Flask older than 2.3 needs the `blinker` package; without it the Flask integration is not installed and a warning is logged.
+- When Starlette or FastAPI is importable, every app runs in its own scope and an exception that escapes a route is sent as unhandled with the request and the route path as the transaction, for example `/orders/{order_id}`. With `send_default_pii=True` the JSON or form body the app read (up to 10 KB) is sent too; without it the body is not even copied.
 - Celery tasks (with `cronitor.celery.initialize(app)`) each run in their own scope with the task name as the transaction.
+
+The integrations are tested with Django 4.2 and newer, Flask 2.2 and newer, FastAPI 0.100 (Starlette 0.27) and newer, and Celery 5.3 and newer.
 
 For any other WSGI or ASGI framework, wrap the app yourself:
 
@@ -178,7 +182,7 @@ application = CronitorWSGIMiddleware(application)  # WSGI
 app = CronitorASGIMiddleware(app)                  # ASGI (HTTP and websockets)
 ```
 
-Each request then runs in its own scope, and an exception that escapes the app, including while a streamed WSGI response is iterated, is sent as unhandled with the request. The transaction is the request path with id-like segments replaced by `{id}`, for example `/orders/{id}/checkout`. Like Sentry's raw WSGI and ASGI middleware, these events never include cookies; the raw ASGI middleware also leaves out the client IP.
+Each request then runs in its own scope, and an exception that escapes the app, including while a streamed WSGI response is iterated, is sent as unhandled with the request. The transaction is the request path with id-like segments replaced by `{id}`, for example `/orders/{id}/checkout`. Like Sentry's raw WSGI and ASGI middleware, these events never include cookies; the raw ASGI middleware also leaves out the client IP. The WSGI middleware never sends the request body; the ASGI middleware sends a JSON or form body the app read only with `send_default_pii=True`.
 
 The last 100 breadcrumbs (`max_breadcrumbs`) are attached to each event. `cronitor.init(integrations=False)` sets options without installing anything. Settings you assign directly, such as `cronitor.ingest_key = ...`, keep working.
 
@@ -192,7 +196,7 @@ cronitor.set_context('order', {'id': 'ord_7', 'total': 49})
 cronitor.add_breadcrumb(message='cache warmed', category='cache')
 ```
 
-These apply to every later event from the same scope. Set in the main thread, they apply process-wide; each other thread starts with a copy of that scope, and inside a Django request they last for that request only; use `with cronitor.scope.isolated():` to get the same isolation around other units of work. Tags and extra passed to `capture_exception` or `capture_message` win over the scope's. Every event also carries `runtime` and `os` contexts.
+These apply to every later event from the same scope. Set in the main thread, they apply process-wide; each other thread starts with a copy of that scope, and inside a Django request they last for that request only; use `with cronitor.scope.isolated():` to get the same isolation around other units of work. Tags and extra passed to `capture_exception` or `capture_message` win over the scope's. After `cronitor.init()`, every event also carries `runtime` and `os` contexts.
 
 #### Filtering and sampling
 
@@ -210,11 +214,27 @@ cronitor.init(
 )
 ```
 
+`sample_rate` is a number from 0 to 1; a string that holds one, as read from an environment variable, is accepted. Any other value is ignored with a warning and every event is sent.
+
+If `before_send` raises, the event is dropped and a warning is logged: a scrubbing hook that fails never lets the unscrubbed event out.
+
 #### Privacy
 
-By default, as in Sentry's SDK, no user, cookies or client IP addresses are collected automatically: `X-Forwarded-For` and similar headers are filtered. Set `send_default_pii=True` to add the logged-in user (Django's `request.user`, Flask-Login's `current_user`, or Starlette's `request.user`), the client IP, and cookies. `Authorization`, `Cookie` and API key headers, and form fields, cookies and local variables whose names look sensitive (password, secret, token, api_key, auth, session, cookie, card, cvv, iban, jwt, signature and similar) are always replaced with `[Filtered]`, and so is any local variable whose value looks like a payment card number. A user you set with `cronitor.set_user()` is always sent.
+By default no user, cookies, client IP addresses, request bodies or query string values are collected automatically: the request body is left out, every query string parameter keeps its name and loses its value (`?email=[Filtered]&page=[Filtered]`; a parameter without a value, `?flag`, stays as it is), `X-Forwarded-For` and similar headers are filtered, and the access logs of uvicorn, gunicorn, hypercorn, aiohttp, tornado and the werkzeug development server, whose lines start with the client address, are not kept as breadcrumbs. Set `send_default_pii=True` to add the logged-in user (Django's `request.user`, Flask-Login's `current_user`, or Starlette's `request.user`), the client IP, cookies, the values of the query string, the request body (Django form fields, the Flask form or JSON body, a Starlette, FastAPI or ASGI JSON or form body, each only as far as the app has read it), access-log breadcrumbs, and e-mail and IP addresses in log text. `Authorization`, `Cookie` and API key headers, and query string parameters, form fields, cookies and local variables whose names look sensitive are always replaced with `[Filtered]`, also with `send_default_pii=True` (`?token=[Filtered]&page=2`), and so is any local variable whose value looks like a payment card number. The request URL and the `Host` header are sent without userinfo (`user:password@`), and neither the URL nor the query string carries a fragment. A header whose value is a URL or holds one, such as `Referer`, `Origin`, `X-Original-Url` or `Link`, is filtered in the same way whatever its name: no userinfo, no fragment, and the query string treated like the request's. A user you set with `cronitor.set_user()` is always sent. `cronitor.api_key`, `cronitor.ingest_key` and an API key you gave to a monitor (`cronitor.Monitor('key', api_key=...)`; the newest 100 are remembered) are replaced with `[Filtered]` wherever they appear in an event, for example inside a URL in a breadcrumb, a log message or the text of an exception from a failed ping.
 
-Local variables are sent by default, as in Sentry's SDK: each frame carries up to 50 variables, each a `repr` cut to 256 characters, with nested containers shortened. Turn them off with `include_local_variables=False` (or `cronitor.include_local_variables = False`).
+Credentials inside free text are replaced before an event is sent: in exception messages, in the text of `capture_message`, in breadcrumb messages, and in the message, template and parameters of an event made from a log record. Three shapes are recognized: `Bearer <token>` and `Basic <token>`, the userinfo of a URL (`postgres://user:password@db/app` is sent as `postgres://[Filtered]@db/app`), and `name=value` or `name: value` where the name looks sensitive (`token=[Filtered]`). Everything else in an exception message, in the text of `capture_message` and in a breadcrumb you add yourself is sent as written, e-mail and IP addresses included, so do not put personal data there that you do not want in Cronitor.
+
+Text that comes from your application's log is treated more strictly, because a log line is written for the people who run the application and often names who did what from where. Without `send_default_pii`, e-mail addresses and IPv4 and IPv6 addresses are replaced with `[Filtered]` in breadcrumbs made from log records and in the message, template and parameters of an event made from a log record (`sign-in of [Filtered] from [Filtered]`). The exception attached to `logger.exception(...)` keeps its own message. With `send_default_pii=True` nothing is masked.
+
+An SQL statement in a breadcrumb never carries a value, with or without `send_default_pii`: the parameters of a query are not collected, and the string and numeric literals written into the statement are replaced with `?` (`SELECT * FROM users WHERE email = ? LIMIT ?`). Names, keywords, placeholders and comments stay. The statement is read the way the database of the connection reads it (in MySQL a string can stand in double quotes, in PostgreSQL between `$$`). Where the text can be read in two ways, such as a quote after a backslash, or a literal does not end, for example because the statement was cut at 1000 characters, the rest of the statement is replaced as well. This applies to the breadcrumbs of the Django integration and to a breadcrumb you add with `type='query'` (name the database in `data={'db.system': 'mysql'}` when it is MySQL, PostgreSQL or Oracle).
+
+The `message` of a ping is treated like the text of an event. `@cronitor.job` sends the text of the exception with the `fail` ping when your function raises, and what your function returned with the `complete` ping (pass `include_output=False` to send no return value). The Celery integration sends the text of the exception of a failed or retried task. In these messages, and in one you pass yourself to `monitor.ping(message=...)`, credentials in the three shapes above are replaced (`token=[Filtered]`). Everything else, e-mail and IP addresses included, is sent as written.
+
+A name looks sensitive when it holds one of these words anywhere: password, passwd, pwd, secret, token, api_key, apikey, auth, credential, session, csrf, xsrf, cookie, private_key, access_key, jwt, bearer, signature, dsn, card, cvv, cvc, iban, ssn. `otp` and `pin` count as a whole part of a name (`otp`, `otp_code`, `user-pin`, `userPin`, but not `shipping`), and `code`, the one-time code of an OAuth or sign-in redirect, only as the whole name (`?code=...`, but not `status_code`). The names are compared without regard to case.
+
+Local variables are never sent unless you turn them on with `cronitor.init(include_local_variables=True)` (or `cronitor.include_local_variables = True`). Each frame then carries up to 50 variables, each cut to 256 characters. Plain data (numbers, strings, bytes, `None`, dates, decimals, and lists, tuples, sets and dicts of them, shortened to 10 items and 3 levels) is written like its `repr`. Any other object is written as its type only, for example `<myapp.models.Order>` or `<django.db.models.query.QuerySet>`: its `repr()` is never called and it is never iterated, so capturing an error cannot run a database query or any other code of the object. What the request data filters is filtered in variables too: the WSGI `environ`, the ASGI `scope` and the request objects of the web frameworks are replaced by a marker such as `<WSGI environ>` and never serialized; values under sensitive keys are filtered at any depth of a dict or a list of header pairs; `Bearer ...` credentials and sensitive `name=value` or `"name": "value"` pairs are filtered inside strings and raw bodies; and client address keys such as `REMOTE_ADDR` and `X-Forwarded-For` are filtered unless `send_default_pii` is set.
+
+Without `cronitor.init()`, `capture_exception` and `capture_message` send the event that version 4.10.0 sent, with the same fields: no local variables, no `runtime` and `os` contexts, and nothing is captured automatically. The only difference is that credentials in the exception message or the message text are replaced, as described above.
 
 #### Capturing exceptions and messages
 
@@ -245,7 +265,9 @@ monitor.capture_exception()   # inside an except block, defaults to the current 
 monitor.capture_message('Import finished with warnings', level='warning')
 ```
 
-`capture_exception` and `capture_message` return the event id, or `None` if nothing was sent (for example when `cronitor.ingest_key` is not configured). Events include the exception chain (`raise ... from ...`), the members of an exception group, stack frames with five lines of source context, the hostname, release, and environment. Local variables are included, with sensitive names and card numbers filtered (see Privacy); set `include_local_variables=False` to leave them out. `fingerprint` accepts a string or a list of strings for custom grouping; omit it to use Cronitor's default grouping.
+`capture_exception` and `capture_message` return the event id, or `None` if nothing was sent (for example when `cronitor.ingest_key` is not configured). Events include the exception chain (`raise ... from ...`), the members of an exception group, stack frames with five lines of source context, the hostname, release, and environment. Source context is only read from Python source: a regular file named `*.py` or `*.pyw`, or the script Python was started with, of at most 5 MB. A frame of code that was compiled under another file name, a template or a configuration file run with `exec` for example, is sent without source lines. Local variables are left out unless you set `include_local_variables=True` (see Privacy). `fingerprint` accepts a string or a list of strings for custom grouping; omit it to use Cronitor's default grouping.
+
+An event is at most 200 KB of JSON, the size Cronitor's ingest accepts whole. A larger one is trimmed until it fits, in this order: local variables, the source lines around each frame, `extra`, breadcrumbs, the request body, and then the oldest frames of each exception (the last 20 are kept, then 10, 5, 2, 1). `extra['_trimmed']` on the event says what was dropped.
 
 Queued events are flushed automatically when the process exits. Call `cronitor.flush(timeout=2.0)` to flush earlier, for example at the end of a serverless handler.
 
@@ -554,14 +576,16 @@ Fork, then clone the repo:
 
 Set up your machine:
 
-    pip install -r requirements
-    pip install pytest
+    pip install -r requirements.txt -r requirements-dev.txt
+    pip install -r requirements-frameworks.txt   # optional: Django, Flask, FastAPI and Celery, for the integration tests
 
 Make sure the tests pass:
 
     pytest
 
-**Optional:** Run integration tests against the real Cronitor API:
+The default run never leaves your machine: `conftest.py` fails any test that connects to a host other than loopback, and tests that need an HTTP server start one on `127.0.0.1`.
+
+**Optional:** Run the tests marked `live` against the real Cronitor API. Without the variable they are skipped, and the summary says so:
 
     export CRONITOR_TEST_API_KEY=your_api_key_here
     pytest cronitor/tests/test_integration.py -v

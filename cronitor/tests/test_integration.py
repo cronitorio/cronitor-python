@@ -13,7 +13,13 @@ Usage:
 
 import os
 import unittest
+
+import pytest
+
 import cronitor
+
+# the only tests that leave the machine: conftest.py skips them unless CRONITOR_TEST_API_KEY is set
+pytestmark = pytest.mark.live
 
 
 # Check if integration tests should run

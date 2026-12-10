@@ -82,3 +82,49 @@ class CeleryCaptureTests(CaptureTestCase):
         self.assertEqual(after['tags'], {})
         self.assertNotIn('transaction', after)
         self.assertNotIn('inside the task', [crumb.get('message') for crumb in after.get('breadcrumbs', {}).get('values', [])])
+
+
+class CeleryPingMessageTests(CaptureTestCase):
+    """The text of the exception of a failed or retried task is the message of its ping: without credentials."""
+
+    SECRET_TEXT = 'broker gone: amqp://worker:hunter2@mq.test/jobs password=pw-12345 for ada@example.test'
+    SCRUBBED_TEXT = 'broker gone: amqp://[Filtered]@mq.test/jobs password=[Filtered] for ada@example.test'
+
+    def setUp(self):
+        super().setUp()
+        modules = patch.dict(sys.modules, _celery_stand_ins())
+        modules.start()
+        self.addCleanup(modules.stop)
+        sys.modules.pop('cronitor.celery', None)
+        self.celery = importlib.import_module('cronitor.celery')
+        self.celery.initialize(MagicMock())
+
+        # the session that sends the pings: what it is given is what would go on the network
+        session = patch('cronitor.Monitor._req')
+        self.session = session.start()
+        self.addCleanup(session.stop)
+
+        self.task = MagicMock(throws=())
+        self.task.name = 'tasks.import_orders'
+        self.task.request.id = 'task-id-1'
+        self.task.request.headers = {}
+        self.task.request.get.return_value = {}
+
+    def sent(self):
+        return [(sent.kwargs['params']['state'], sent.kwargs['params']['message'])
+                for sent in self.session.get.call_args_list]
+
+    def test_the_ping_of_a_failed_task(self):
+        error = ValueError(self.SECRET_TEXT)
+        self.celery.ping_monitor_on_failure(sender=self.task, task_id='task-id-1', exception=error, args=(),
+                                            kwargs={}, traceback=None, einfo=None)
+        self.assertEqual(self.sent(), [('fail', self.SCRUBBED_TEXT)])
+        # the event of the same exception has the same text
+        self.assertEqual(self.only_event()['exception']['values'][-1]['value'], self.SCRUBBED_TEXT)
+
+    def test_the_ping_of_a_retried_task(self):
+        self.celery.ping_monitor_on_retry(sender=self.task, request=self.task.request,
+                                          reason=ConnectionError(self.SECRET_TEXT), einfo=None)
+        self.celery.ping_monitor_on_retry(sender=self.task, request=self.task.request, reason=self.SECRET_TEXT,
+                                          einfo=None)
+        self.assertEqual(self.sent(), [('fail', self.SCRUBBED_TEXT)] * 2)
