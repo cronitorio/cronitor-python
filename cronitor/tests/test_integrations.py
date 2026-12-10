@@ -732,6 +732,28 @@ class FlaskTests(CaptureTestCase):
         self.assertEqual(second['tags'], {})
         self.assertNotIn('user', second)
 
+    def test_message_captured_in_a_view_has_the_request_and_only_its_own_tag_and_breadcrumb(self):
+        import flask
+
+        app = flask.Flask('shop')
+
+        @app.get('/orders/<int:order_id>/stock')
+        @app.get('/stock')
+        def stock(order_id=None):
+            low_stock(order_id)
+            return 'ok'
+
+        with flask_integration_installed():
+            client = app.test_client(use_cookies=False)     # or the client replaces the Cookie header with its own jar
+            for path in ('/orders/123/stock', '/stock'):
+                response = client.get(path, environ_base={'REMOTE_ADDR': '203.0.113.9'}, headers={
+                    'Cookie': 'sessionid=cookie-secret', 'X-Forwarded-For': '198.51.100.7'})
+                self.assertEqual(response.status_code, 200)
+        first, second = self.flushed_events()
+        assert_request_message(self, first, 'stock', 'http://localhost/orders/123/stock',
+                               {'order': '123'}, ['loaded order 123'])
+        assert_request_message(self, second, 'stock', 'http://localhost/stock', {}, [])
+
     def test_without_signals_nothing_is_patched_and_a_warning_says_so(self):
         # Flask older than 2.3 raises this from every signal method when blinker is not installed
         import flask
