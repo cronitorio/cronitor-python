@@ -53,6 +53,25 @@ def django_integration_installed():
             got_request_exception.disconnect(dispatch_uid='cronitor')
 
 
+# what the new requests of the message tests send: a cookie, the peer address and X-Forwarded-For
+CLIENT_SECRETS = ('cookie-secret', '203.0.113.9', '198.51.100.7')
+
+
+def assert_request_message(case, event, transaction, url, tags, breadcrumbs):
+    """``event`` is the warning 'stock is low' that a GET of ``url`` captured: a message and not
+    an error, with the request, exactly these tags and breadcrumbs, and nothing of the client."""
+    case.assertEqual((event['message'], event['level']), ({'formatted': 'stock is low'}, 'warning'))
+    case.assertEqual(sorted(set(event) & {'exception', 'threads', 'stacktrace', 'user'}), [])
+    case.assertNotIn('"mechanism"', json.dumps(event))
+    case.assertEqual((event.get('transaction'), event['request']['method'], event['request']['url']),
+                     (transaction, 'GET', url))
+    case.assertEqual(event['tags'], tags)
+    case.assertEqual([crumb['message'] for crumb in event.get('breadcrumbs', {}).get('values', [])], breadcrumbs)
+    case.assertNotIn('cookies', event['request'])
+    case.assertEqual([(path, value) for path, value in _leaves(event)
+                      if any(secret in str(value) for secret in CLIENT_SECRETS)], [])
+
+
 class UncaughtExceptionTests(CaptureTestCase):
 
     def test_excepthook_sends_unhandled_event_and_calls_previous_hook(self):
@@ -393,6 +412,32 @@ class WSGITests(CaptureTestCase):
         self.assertEqual(pii_event['user'], {'ip_address': '203.0.113.9'})
         self.assertEqual(after['tags'], {})
         self.assertNotIn('request', after)
+
+    def test_message_captured_in_a_request_has_the_request_and_only_its_own_tag_and_breadcrumb(self):
+        from cronitor.wsgi import CronitorWSGIMiddleware
+
+        def app(environ, start_response):
+            if environ['PATH_INFO'] != '/health':
+                cronitor.set_tag('order', '123')
+                cronitor.add_breadcrumb(message='loaded order 123')
+            cronitor.capture_message('stock is low', level='warning')
+            start_response('200 OK', [('Content-Type', 'text/plain')])
+            return [b'ok']
+
+        def get(path):
+            environ = {'REQUEST_METHOD': 'GET', 'PATH_INFO': path, 'SERVER_NAME': 'localhost', 'SERVER_PORT': '8000',
+                       'HTTP_HOST': 'shop.test', 'HTTP_COOKIE': 'sessionid=cookie-secret',
+                       'HTTP_X_FORWARDED_FOR': '198.51.100.7', 'REMOTE_ADDR': '203.0.113.9', 'wsgi.url_scheme': 'https'}
+            statuses = []
+            body = CronitorWSGIMiddleware(app)(environ, lambda status, headers: statuses.append(status))
+            self.assertEqual((statuses, list(body)), (['200 OK'], [b'ok']))
+
+        get('/orders/123/stock')
+        get('/health')
+        first, second = self.flushed_events()
+        assert_request_message(self, first, '/orders/{id}/stock', 'https://shop.test/orders/123/stock',
+                               {'order': '123'}, ['loaded order 123'])
+        assert_request_message(self, second, '/health', 'https://shop.test/health', {}, [])
 
 
 class RequestSecretsInLocalsTests(CaptureTestCase):
