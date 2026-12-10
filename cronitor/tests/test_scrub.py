@@ -20,10 +20,22 @@ GIVE_UP_AFTER = 60
 
 TIMING_SCRIPT = r'''
 import json, sys, time
-from cronitor import capture
+import cronitor
+from cronitor import capture, web
 
 size = int(sys.argv[1])
-inputs = {
+function = FUNCTION
+inputs = INPUTS
+timings = {}
+for name, text in inputs.items():
+    assert len(text) >= size - 10, name
+    start = time.perf_counter()
+    function(text)
+    timings[name] = time.perf_counter() - start
+print(json.dumps(timings))
+'''
+
+SCRUB_TEXT_INPUTS = '''{
     'sensitive words, no separator': 'token' * (size // 5),
     'name characters, then a sensitive word': 'a-' * (size // 2) + 'token',
     'name characters only': 'a' * size,
@@ -38,19 +50,27 @@ inputs = {
     'authorities without userinfo': 'a://b:c' * (size // 7) + ' @',
     'scheme marks only': '://' * (size // 3) + ' @',
     'at signs only': '@' * size,
-}
-timings = {}
-for name, text in inputs.items():
-    assert len(text) >= size - 10, name
-    start = time.perf_counter()
-    capture.scrub_text(text)
-    timings[name] = time.perf_counter() - start
-print(json.dumps(timings))
-'''
+}'''
+
+URL_INPUTS = '''{
+    # each ends with a URL, or a text without "://" is not searched for URLs at all
+    'letters only': 'a' * size + ' x://y',
+    'scheme characters only': 'a+.-' * (size // 4) + ' x://y',
+    'schemes without a url': 'http:/' * (size // 6) + ' x://y',
+    'urls without a query': 'http://a ' * (size // 9),
+    'one url of question marks': 'http://a/' + '?' * size,
+    'one url of separators': 'http://a/?' + '&;' * (size // 2),
+    'one url of empty parameters': 'http://a/?' + '=&' * (size // 2),
+    'one url of percent signs': 'http://a/?a=' + '%' * size,
+    'one url of fragments': 'http://a/' + '#' * size,
+    'nested urls': 'http://a/?u=' * (size // 12),
+}'''
 
 
-def hostile_timings(script):
-    """Run ``script`` in its own interpreter and return the seconds it printed for each input."""
+def hostile_timings(function, inputs):
+    """Seconds that ``function`` takes on each of ``inputs``, both given as source text, in an interpreter
+    of its own: a pattern that is not linear would not come back."""
+    script = TIMING_SCRIPT.replace('FUNCTION', function).replace('INPUTS', inputs)
     env = dict(os.environ, PYTHONPATH=ROOT)
     result = subprocess.run([sys.executable, '-c', script, str(HOSTILE_SIZE)], env=env, capture_output=True,
                             text=True, timeout=GIVE_UP_AFTER)
@@ -84,7 +104,62 @@ class SensitiveNameTests(unittest.TestCase):
             self.assertFalse(capture.is_sensitive(name), name)
 
 
-class QueryStringTests(unittest.TestCase):
+class WithPii(unittest.TestCase):
+
+    def setUp(self):
+        option = patch.object(cronitor, 'send_default_pii', True)
+        option.start()
+        self.addCleanup(option.stop)
+
+
+class QueryWithoutPiiTests(unittest.TestCase):
+    """Without send_default_pii no value of the query string leaves the machine."""
+
+    def test_every_parameter_keeps_its_name_and_loses_its_value(self):
+        for query, expected in (
+                ('email=ada%40example.test&page=2&q=red+shoes', 'email=[Filtered]&page=[Filtered]&q=[Filtered]'),
+                ('token=t-1&phone=555-0100', 'token=[Filtered]&phone=[Filtered]'),
+                ('a=1;b=2', 'a=[Filtered];b=[Filtered]'),
+                ('ids%5B%5D=7&ids%5B%5D=8', 'ids%5B%5D=[Filtered]&ids%5B%5D=[Filtered]'),
+                ('next=/cb?page=2', 'next=[Filtered]'),
+                ('page=2#frag', 'page=[Filtered]'),
+        ):
+            self.assertEqual(web.filtered_query(query), expected)
+
+    def test_a_parameter_without_a_value_stays(self):
+        for query in ('', 'flag', 'flag&debug', 'a=', 'a=&b', '=', '&&'):
+            self.assertEqual(web.filtered_query(query), query)
+        self.assertEqual(web.filtered_query('flag&page=2&empty='), 'flag&page=[Filtered]&empty=')
+        self.assertIsNone(web.filtered_query(None))
+
+    def test_the_request_block_and_url_valued_headers_hold_no_query_value(self):
+        request = web.request('https://shop.test/search', 'GET', 'q=red+shoes&email=ada%40example.test&flag', [
+            ('Referer', 'https://ref.test/list?customer=ada%40example.test&page=2#top'),
+            ('X-Forwarded-Uri', '/search?q=red+shoes'),
+            ('Link', '<https://shop.test/list?page=3>; rel="next", <https://ada:pw@shop.test/list?page=1>; rel="prev"'),
+            ('Origin', 'https://shop.test'),
+        ])
+        self.assertEqual(request['query_string'], 'q=[Filtered]&email=[Filtered]&flag')
+        self.assertEqual(request['headers'], {
+            'Referer': 'https://ref.test/list?customer=[Filtered]&page=[Filtered]',
+            'X-Forwarded-Uri': '/search?q=[Filtered]',
+            'Link': '<https://shop.test/list?page=[Filtered]>; rel="next", <https://shop.test/list?page=[Filtered]>; rel="prev"',
+            'Origin': 'https://shop.test',
+        })
+        self.assertEqual(request['url'], 'https://shop.test/search')
+
+    def test_the_url_filter_is_linear_on_100_kb_of_hostile_text(self):
+        for function in ('web.filtered_url', 'web.filtered_query', 'web._header_value'):
+            timings = hostile_timings(function, URL_INPUTS)
+            self.assertEqual({name: seconds for name, seconds in timings.items() if seconds > TIME_BOUND}, {}, function)
+            self.assertEqual(len(timings), 10)
+        with_pii = 'lambda text: (setattr(cronitor, "send_default_pii", True), web._header_value(text))'
+        timings = hostile_timings(with_pii, URL_INPUTS)
+        self.assertEqual({name: seconds for name, seconds in timings.items() if seconds > TIME_BOUND}, {})
+
+
+class QueryStringTests(WithPii):
+    """With send_default_pii the values are sent, except those of parameters with a sensitive name."""
 
     def test_the_values_of_sensitive_parameters_are_replaced_and_everything_else_is_kept(self):
         query = ('token=t-1&password=pw&api_key=k-1&code=c-1&otp=123456&pin=4321&ssn=078-05-1120'
@@ -121,7 +196,7 @@ class QueryStringTests(unittest.TestCase):
         self.assertEqual(request['query_string'], 'code=[Filtered]&state=xyz&otp=[Filtered]')
 
 
-class UrlTests(unittest.TestCase):
+class UrlTests(WithPii):
 
     def test_userinfo_and_fragment_are_removed_and_the_query_is_filtered(self):
         for url, expected in (
@@ -160,7 +235,7 @@ class UrlTests(unittest.TestCase):
                          ('http://shop.test/orders/42', 'page=2', {'Host': 'shop.test', 'Accept': '*/*'}))
 
 
-class HeaderTests(unittest.TestCase):
+class HeaderTests(WithPii):
 
     def test_a_header_whose_value_is_a_url_goes_through_the_url_filter(self):
         sent = web.headers([
@@ -179,15 +254,14 @@ class HeaderTests(unittest.TestCase):
             'X-Original-Url': 'https://cb.test/cb?code=[Filtered]&state=xyz',
             'X-Forwarded-Uri': '/cb?otp=[Filtered]&next=%2Fhome',
             'X-Rewrite-Url': '/plain/path',
-            # a value runs to the next quote, "&", ",", ";", brace or space, so the ">" goes with it
-            'Link': '<https://[Filtered]@shop.test/next?token=[Filtered]; rel="next"',
+            'Link': '<https://shop.test/next?token=[Filtered]>; rel="next"',
             'User-Agent': 'Mozilla/5.0 (compatible; bot/2.1; +http://www.bot.test/bot.html)',
             'Accept': '*/*',
         })
 
     def test_headers_filtered_by_name_stay_filtered(self):
         sent = web.headers([('Authorization', 'Bearer abcdefgh12345678'), ('X-Auth-Url', 'https://a:b@c.test/'),
-                            ('X-Forwarded-For', '203.0.113.9')])
+                            ('Cookie', 'sessionid=abc')])
         self.assertEqual(set(sent.values()), {'[Filtered]'})
 
 
@@ -228,7 +302,7 @@ class ScrubTextTests(unittest.TestCase):
             self.assertEqual(capture.scrub_text(text), text)
 
     def test_every_pattern_is_linear_on_100_kb_of_hostile_text(self):
-        timings = hostile_timings(TIMING_SCRIPT)
+        timings = hostile_timings('capture.scrub_text', SCRUB_TEXT_INPUTS)
         self.assertEqual({name: seconds for name, seconds in timings.items() if seconds > TIME_BOUND}, {})
         self.assertEqual(len(timings), 14)
 

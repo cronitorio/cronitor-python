@@ -300,11 +300,11 @@ class DjangoTests(CaptureTestCase):
         self.assertEqual(event['transaction'], '/orders/{order_id}/checkout')
         request = event['request']
         self.assertEqual((request['method'], request['url'], request['query_string']),
-                         ('POST', 'http://testserver/orders/123/checkout', 'coupon=FALL&token=[Filtered]'))
+                         ('POST', 'http://testserver/orders/123/checkout', 'coupon=[Filtered]&token=[Filtered]'))
         self.assertNotIn('data', request)
         for header in ('Authorization', 'X-Forwarded-For', 'Cookie'):
             self.assertEqual(request['headers'][header], '[Filtered]')
-        self.assertEqual(request['headers']['Referer'], 'https://ref.test/page?token=[Filtered]&page=2')
+        self.assertEqual(request['headers']['Referer'], 'https://ref.test/page?token=[Filtered]&page=[Filtered]')
         self.assertNotIn('cookies', request)
         self.assertNotIn('REMOTE_ADDR', request['env'])
         self.assertNotIn('user', event)
@@ -315,10 +315,13 @@ class DjangoTests(CaptureTestCase):
 
         with django_integration_installed():
             client = Client(raise_request_exception=False)
-            client.post('/orders/123/checkout', {'amount': '5', 'email': 'ada@example.test', 'password': 'pw'})
+            fields = {'amount': '5', 'email': 'ada@example.test', 'password': 'pw'}
+            client.post('/orders/123/checkout?coupon=FALL&token=t-1', fields)
             with patch.object(cronitor, 'send_default_pii', True):
-                client.post('/orders/123/checkout', {'amount': '5', 'email': 'ada@example.test', 'password': 'pw'})
+                client.post('/orders/123/checkout?coupon=FALL&token=t-1', fields)
         default, with_pii = self.flushed_events()
+        self.assertEqual((default['request']['query_string'], with_pii['request']['query_string']),
+                         ('coupon=[Filtered]&token=[Filtered]', 'coupon=FALL&token=[Filtered]'))
         self.assertNotIn('data', default['request'])
         self.assertEqual(_found(default, 'ada@example.test'), [])
         self.assertEqual(with_pii['request']['data'],
@@ -475,7 +478,7 @@ class WSGITests(CaptureTestCase):
         self.assertEqual(event['tags'], {'order': '123'})
         self.assertEqual(event['breadcrumbs']['values'][-1]['message'], 'streamed first chunk')
         self.assertEqual(event['request']['url'], 'https://shop.test/export/123/550e8400-e29b-41d4-a716-446655440000')
-        self.assertEqual(event['request']['query_string'], 'q=1&otp=[Filtered]')
+        self.assertEqual(event['request']['query_string'], 'q=[Filtered]&otp=[Filtered]')
         self.assertEqual(event['transaction'], '/export/{id}/{id}')
         self.assertEqual(event['exception']['values'][-1]['stacktrace']['frames'][0]['function'], 'body')
         self.assertEqual(event['request']['headers']['Authorization'], '[Filtered]')
@@ -484,6 +487,7 @@ class WSGITests(CaptureTestCase):
             with self.assertRaises(ValueError):
                 list(CronitorWSGIMiddleware(app)(environ, lambda status, headers: None))
             pii_event = self.flushed_events()[-1]
+        self.assertEqual(pii_event['request']['query_string'], 'q=1&otp=[Filtered]')
         self.assertNotIn('cookies', pii_event['request'])
         self.assertEqual(pii_event['user'], {'ip_address': '203.0.113.9'})
         self.assertEqual(after['tags'], {})
@@ -738,7 +742,7 @@ class ASGITests(CaptureTestCase):
         event = self.only_event()
         self.assertEqual(_found(event, 'hunter2') + _found(event, 'secret-fragment'), [])
         self.assertEqual((event['request']['url'], event['request']['query_string'], event['transaction']),
-                         ('http://shop.test/orders/42', 'page=2', '/orders/{id}'))
+                         ('http://shop.test/orders/42', 'page=[Filtered]', '/orders/{id}'))
 
     def test_json_body_that_is_a_list_is_scrubbed(self):
         import asyncio
@@ -1039,7 +1043,7 @@ class FastAPITests(CaptureTestCase):
         self.assertEqual(event['transaction'], '/orders/{order_id}')
         self.assertEqual(event['tags'], {'order': '123'})
         self.assertEqual((event['request']['url'], event['request']['query_string']),
-                         ('http://testserver/orders/123', 'coupon=FALL&pin=[Filtered]'))
+                         ('http://testserver/orders/123', 'coupon=[Filtered]&pin=[Filtered]'))
         self.assertNotIn('data', event['request'])
         for header in ('cookie', 'x-forwarded-for'):
             self.assertEqual(event['request']['headers'][header], '[Filtered]')
@@ -1063,14 +1067,16 @@ class FastAPITests(CaptureTestCase):
         with patch.object(Starlette, '__call__', Starlette.__call__):
             starlette_integration.install()
             client = TestClient(app, raise_server_exceptions=False)
-            client.post('/orders/123', json=body)
+            client.post('/orders/123?coupon=FALL&pin=4321', json=body)
             with patch.object(cronitor, 'send_default_pii', True):
-                client.post('/orders/123', json=body)
+                client.post('/orders/123?coupon=FALL&pin=4321', json=body)
         default, with_pii = self.flushed_events()
         self.assertNotIn('data', default['request'])
         self.assertEqual(_found(default, 'ada@example.test'), [])
         self.assertEqual(with_pii['request']['data'], {'amount': 5, 'payer': {
             'email': 'ada@example.test', 'api_key': '[Filtered]', 'numbers': ['[Filtered]']}})
+        self.assertEqual((default['request']['query_string'], with_pii['request']['query_string']),
+                         ('coupon=[Filtered]&pin=[Filtered]', 'coupon=FALL&pin=[Filtered]'))
 
     def test_message_captured_in_an_endpoint_has_the_request_and_only_its_own_tag_and_breadcrumb(self):
         import asyncio

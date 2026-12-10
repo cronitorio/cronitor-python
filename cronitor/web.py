@@ -16,8 +16,9 @@ MAX_BODY_DEPTH = 10
 def headers(pairs):
     """``pairs`` of (name, value) as a dict, sensitive values replaced.
 
-    A header is filtered by its name. Any other value that is a URL (``Referer``, ``Origin``,
-    ``X-Original-Url``, ``X-Forwarded-Uri``, whatever the name) is filtered like the request URL."""
+    A header is filtered by its name. Any other value that is a URL or holds one (``Referer``, ``Origin``,
+    ``X-Original-Url``, ``X-Forwarded-Uri``, ``Link``, whatever the name) is filtered like the request URL
+    and its query string."""
     pii = cronitor.send_default_pii
     result = {}
     for name, value in pairs:
@@ -37,10 +38,16 @@ def _header_value(value):
         return value
     if _ABSOLUTE_URL.match(value) or value.startswith('/'):
         return filtered_url(value)
-    if '://' in value:
-        # a URL inside other text, as in a Link header
-        return capture.scrub_text(value)
-    return value
+    if '://' not in value:
+        return value
+    # URLs inside other text, as in a Link header: each URL through the URL filter, the text between them
+    # through the text scrubber
+    parts, done = [], 0
+    for match in _URL_IN_TEXT.finditer(value):
+        parts.extend((capture.scrub_text(value[done:match.start()]), filtered_url(match.group(0))))
+        done = match.end()
+    parts.append(capture.scrub_text(value[done:]))
+    return ''.join(parts)
 
 
 def scrubbed(value, depth=0):
@@ -60,11 +67,13 @@ def scrubbed(value, depth=0):
 
 
 _ABSOLUTE_URL = re.compile(r'[A-Za-z][A-Za-z0-9+.-]*://')
+# A scheme is only tried where no scheme character comes before it, which keeps the pattern linear.
+_URL_IN_TEXT = re.compile(r'''(?<![A-Za-z0-9+.-])[A-Za-z][A-Za-z0-9+.-]*://[^\s<>"']+''')
 _QUERY_SEPARATOR = re.compile('([&;])')
 
 
 def filtered_url(url):
-    """``url`` without userinfo and without fragment, and with its query string filtered by parameter name."""
+    """``url`` without userinfo and without fragment, and with its query string filtered like the request's."""
     if not url or not isinstance(url, str):
         return url
     base, mark, query = url.split('#', 1)[0].partition('?')
@@ -87,20 +96,27 @@ def path_only(path):
 
 
 def filtered_query(query):
-    """``query`` with the value of every parameter that has a sensitive name replaced.
+    """``query`` as it may be sent: the names and the order of the parameters, and not every value.
 
-    Names, order and every other value stay as received. A credential inside another value, as in
-    ``next=/cb?token=...``, is replaced too; when it only shows after decoding, the whole value is.
+    Without ``send_default_pii`` no value is sent: ``email=[Filtered]&page=[Filtered]``. What a visitor
+    searched for, an e-mail address in a link, an id: a query string is personal data more often than not.
+    A parameter without a value (``?flag``) stays as it is.
+
+    With ``send_default_pii`` the values are sent, except those of parameters with a sensitive name. A
+    credential inside another value, as in ``next=/cb?token=...``, is replaced too; when it only shows
+    after decoding, the whole value is.
+
     A fragment is cut: it is not part of a query string, and an absolute-form request target can carry one.
     """
     if not query or not isinstance(query, str):
         return query
+    pii = cronitor.send_default_pii
     pieces = _QUERY_SEPARATOR.split(query.split('#', 1)[0])
     for index in range(0, len(pieces), 2):
         name, equals, value = pieces[index].partition('=')
         if not value:
             continue
-        if capture.is_sensitive(_decoded(name)):
+        if not pii or capture.is_sensitive(_decoded(name)):
             value = capture.FILTERED
         else:
             decoded = _decoded(value)
@@ -139,8 +155,8 @@ def client_ip(forwarded_for, remote_addr):
 
 def request(url, method, query_string, header_pairs, cookie_header=None, remote_addr=None, env=None,
             cookie_values=None):
-    """The event ``request`` dict. Cookies and the client address only with ``send_default_pii``.
-    The URL is sent without userinfo and fragment, the query string with sensitive values replaced."""
+    """The event ``request`` dict. Cookies, the client address and the values of the query string only
+    with ``send_default_pii``. The URL is sent without userinfo and fragment."""
     data = {'url': filtered_url(url), 'method': method, 'query_string': filtered_query(query_string),
             'headers': headers(header_pairs), 'env': dict(env or {})}
     if cronitor.send_default_pii:
