@@ -149,7 +149,7 @@ def _capture_message(message, level='info', monitor=None, series=None, tags=None
                      fingerprint=None, env=None, fields=None):
     try:
         event = _base_event(level, monitor, series, tags, extra, fingerprint, env)
-        event['message'] = {'formatted': _truncate(_safe_str(message), MAX_MESSAGE_LENGTH)}
+        event['message'] = {'formatted': event_text(message, MAX_MESSAGE_LENGTH)}
         event.update(fields or {})
         return _submit_event(event, {})
     except Exception as e:
@@ -307,7 +307,24 @@ def _base_event(level, monitor, series, tags, extra, fingerprint, env):
         event['environment'] = _truncate(_safe_str(env), MAX_FIELD_LENGTH)
     if cronitor._initialized:
         event['contexts'] = _default_contexts()
-    return scope.current().apply(event)
+    return _scrub_breadcrumbs(scope.current().apply(event))
+
+
+def _scrub_breadcrumbs(event):
+    """Replace credentials in the breadcrumb messages of ``event``. The scope keeps its own breadcrumbs as they are."""
+    breadcrumbs = event.get('breadcrumbs')
+    values = breadcrumbs.get('values') if isinstance(breadcrumbs, dict) else None
+    if values:
+        event['breadcrumbs'] = dict(breadcrumbs, values=[_scrubbed_breadcrumb(crumb) for crumb in values])
+    return event
+
+
+def _scrubbed_breadcrumb(crumb):
+    message = crumb.get('message') if isinstance(crumb, dict) else None
+    if not isinstance(message, str):
+        return crumb
+    scrubbed = scrub_text(message)
+    return crumb if scrubbed == message else dict(crumb, message=scrubbed)
 
 
 _contexts = None
@@ -360,7 +377,7 @@ def _exception_values(exc_info, mechanism, handled):
     for exc_type, exc_value, tb in reversed(chain):
         values.append({
             'type': getattr(exc_type, '__name__', _safe_str(exc_type)),
-            'value': _truncate(_safe_str(exc_value), MAX_VALUE_LENGTH),
+            'value': event_text(exc_value, MAX_VALUE_LENGTH),
             'module': _type_module(exc_type),
             'mechanism': {'type': mechanism, 'handled': handled},
             'stacktrace': {'frames': _frames(tb)},
@@ -432,6 +449,9 @@ _SEQUENCE_BRACKETS = {list: ('[', ']'), tuple: ('(', ')'), set: ('{', '}'), froz
 _FUNCTION_TYPES = (types.FunctionType, types.BuiltinFunctionType, types.MethodType)
 _CLIENT_ADDRESS_KEYS = frozenset(('remote_addr', 'client_ip', 'ip_address'))
 _CREDENTIALS = re.compile(r'\b(?:bearer|basic)\s+[A-Za-z0-9._~+/=-]{8,}', re.IGNORECASE)
+# The userinfo of a URL, scheme://user:password@host: everything from "://" to the last "@" before the
+# path. "/" ends the run, so no character is read from more than one "://" and the pattern is linear.
+_URL_USERINFO = re.compile(r'''://[^\s/?#"'<>]*@''')
 # The start of a ``name=value`` or ``"name": "value"`` pair: a name, then ``=`` or ``:``. A name is only
 # tried where no name character comes before it, so each run of name characters is read once and the
 # pattern is linear in the text. The value is matched apart from it, and only for a sensitive name.
@@ -550,10 +570,22 @@ def _request_marker(value):
 
 
 def scrub_text(text):
-    """``text`` with credentials (``Bearer ...``) and the values of sensitive ``name=value`` or
-    ``"name": "value"`` pairs replaced, for strings that hold a raw header, query string or body.
+    """``text`` with credentials (``Bearer ...``), the userinfo of URLs (``scheme://user:password@``) and
+    the values of sensitive ``name=value`` or ``"name": "value"`` pairs replaced. For free text: exception
+    values, messages, breadcrumbs, and strings that hold a raw header, query string or body.
+    E-mail and IP addresses are not touched.
     The names are those of ``is_sensitive``; ``code`` counts only as a query parameter (``?code=``)."""
-    return _scrub_pairs(_CREDENTIALS.sub(FILTERED, text))
+    text = _CREDENTIALS.sub(FILTERED, text)
+    if '@' in text:
+        text = _URL_USERINFO.sub('://%s@' % FILTERED, text)
+    return _scrub_pairs(text)
+
+
+def event_text(value, limit):
+    """``value`` as the text of an event (an exception value, a message), with credentials replaced, at most
+    ``limit`` characters. The cut comes last, so that it does not hide the start of a credential from the
+    patterns; a much longer text is first cut with room to spare, to bound the work."""
+    return _truncate(scrub_text(_truncate(_safe_str(value), limit + MAX_VAR_LENGTH)), limit)
 
 
 def _scrub_pairs(text):

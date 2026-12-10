@@ -152,14 +152,35 @@ def _param(value):
     return capture._truncate(text, capture.MAX_VALUE_LENGTH)
 
 
+def _scrubbed_params(params, formatted, scrubbed):
+    """``params`` without the credentials that were replaced in the formatted message.
+
+    A parameter that is a credential by its place only, as in ``'token=%s' % token``, is the text that
+    stands in ``formatted`` and no longer in ``scrubbed``.
+    """
+    result = []
+    for param in params:
+        text = param if isinstance(param, str) else capture._safe_str(param)
+        if scrubbed != formatted and text and text in formatted and text not in scrubbed:
+            param = capture.scrub_text(text)
+            if param == text:
+                param = capture.FILTERED
+        elif isinstance(param, str):
+            param = capture.scrub_text(param)
+        result.append(param)
+    return result
+
+
 def _record_event(record):
     params = record.args if isinstance(record.args, (tuple, list)) else ([record.args] if record.args else [])
+    formatted = capture._truncate(_formatted(record), capture.MAX_MESSAGE_LENGTH + capture.MAX_VAR_LENGTH)
+    scrubbed = capture.scrub_text(formatted)
     fields = {
         'logger': record.name,
         'logentry': {
-            'message': capture._truncate(capture._safe_str(record.msg), capture.MAX_MESSAGE_LENGTH),
-            'params': [_param(p) for p in list(params)[:MAX_LOG_PARAMS]],
-            'formatted': capture._truncate(_formatted(record), capture.MAX_MESSAGE_LENGTH),
+            'message': capture.event_text(record.msg, capture.MAX_MESSAGE_LENGTH),
+            'params': _scrubbed_params([_param(p) for p in list(params)[:MAX_LOG_PARAMS]], formatted, scrubbed),
+            'formatted': capture._truncate(scrubbed, capture.MAX_MESSAGE_LENGTH),
         },
     }
     level = _level(record.levelno)

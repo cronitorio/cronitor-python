@@ -1,11 +1,15 @@
 """The filters that keep credentials out of events: by name, and inside text."""
 import json
+import logging
 import os
 import subprocess
 import sys
 import unittest
+from unittest.mock import patch
 
-from cronitor import capture, web
+import cronitor
+from cronitor import capture, integrations, web
+from cronitor.tests.test_capture import CaptureTestCase
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 HOSTILE_SIZE = 100 * 1000
@@ -30,6 +34,10 @@ inputs = {
     'separators only': ':= ' * (size // 3),
     'schemes without a token': 'bearer ' * (size // 7) + 'x',
     'a scheme and a run of spaces': 'basic' + ' ' * size,
+    'an authority without userinfo': 'https://' + 'a' * size + ' @',
+    'authorities without userinfo': 'a://b:c' * (size // 7) + ' @',
+    'scheme marks only': '://' * (size // 3) + ' @',
+    'at signs only': '@' * size,
 }
 timings = {}
 for name, text in inputs.items():
@@ -191,4 +199,99 @@ class ScrubTextTests(unittest.TestCase):
     def test_every_pattern_is_linear_on_100_kb_of_hostile_text(self):
         timings = hostile_timings(TIMING_SCRIPT)
         self.assertEqual({name: seconds for name, seconds in timings.items() if seconds > TIME_BOUND}, {})
-        self.assertEqual(len(timings), 10)
+        self.assertEqual(len(timings), 14)
+
+    def test_userinfo_of_a_url_is_replaced(self):
+        for text, expected in (
+                ('postgres://dbuser:hunter2@db.test/app', 'postgres://[Filtered]@db.test/app'),
+                ('redis://:hunter2@cache:6379/0 timed out', 'redis://[Filtered]@cache:6379/0 timed out'),
+                ('GET https://ada@shop.test/x and https://b:c@d.test', 'GET https://[Filtered]@shop.test/x and https://[Filtered]@d.test'),
+        ):
+            self.assertEqual(capture.scrub_text(text), expected)
+        for text in ('https://shop.test/@ada', 'https://shop.test/mail?to=ada@example.test', 'ada@example.test',
+                     'see http://docs.test/a/b', 'a://b'):
+            self.assertEqual(capture.scrub_text(text), text)
+
+
+SECRETS = ('tok-12345', 'abcdefgh12345678', 'hunter2')
+WITH_SECRETS = ('charge failed: token=tok-12345 with Bearer abcdefgh12345678 at https://ada:hunter2@db.test/pay '
+                'for ada@example.test from 203.0.113.9')
+SCRUBBED = ('charge failed: token=[Filtered] with [Filtered] at https://[Filtered]@db.test/pay '
+            'for ada@example.test from 203.0.113.9')
+
+
+class EventTextTests(CaptureTestCase):
+    """Credentials in the text of an event are replaced before it is sent. E-mail and IP addresses stay."""
+
+    def assert_no_secrets(self, event):
+        found = [(path, value) for path, value in _leaves(event) for secret in SECRETS
+                 if secret in str(value) and 'context' not in path]
+        self.assertEqual(found, [])
+
+    def test_exception_values_of_the_whole_chain_are_scrubbed(self):
+        try:
+            try:
+                raise KeyError('password=hunter2')
+            except KeyError as cause:
+                raise ValueError(WITH_SECRETS) from cause
+        except ValueError as e:
+            cronitor.capture_exception(e)
+        event = self.only_event()
+        self.assertEqual([value['value'] for value in event['exception']['values']],
+                         ["'password=[Filtered]'", SCRUBBED])
+        self.assert_no_secrets(event)
+
+    def test_message_text_is_scrubbed(self):
+        cronitor.capture_message(WITH_SECRETS)
+        event = self.only_event()
+        self.assertEqual(event['message'], {'formatted': SCRUBBED})
+        self.assert_no_secrets(event)
+
+    def test_breadcrumb_messages_are_scrubbed(self):
+        with cronitor.scope.isolated():
+            cronitor.add_breadcrumb(message=WITH_SECRETS, category='payments')
+            cronitor.add_breadcrumb(message='cache warmed', data={'keys': 3})
+            cronitor.add_breadcrumb(category='no message')
+            cronitor.capture_message('checkout failed')
+        event = self.only_event()
+        self.assertEqual([crumb.get('message') for crumb in event['breadcrumbs']['values']],
+                         [SCRUBBED, 'cache warmed', None])
+        self.assertEqual(event['breadcrumbs']['values'][1]['data'], {'keys': 3})
+        self.assert_no_secrets(event)
+
+    def test_events_and_breadcrumbs_made_from_log_records_are_scrubbed(self):
+        log = logging.getLogger('app.payments')
+        with patch.object(logging.Logger, 'callHandlers', logging.Logger.callHandlers), \
+                patch.object(log, 'level', logging.INFO), patch.object(log, 'propagate', False), \
+                cronitor.scope.isolated():
+            integrations._install_logging()
+            log.info('calling the gateway with Bearer abcdefgh12345678')
+            log.error('charge of %s for %s failed: token=%s, retry %d', 'ord_3', 'ada@example.test', 'tok-12345', 2)
+            log.error('refused by %s', 'https://ada:hunter2@db.test/pay')
+            log.error(WITH_SECRETS)
+        first, second, third = self.flushed_events()
+        self.assertEqual(first['logentry'], {
+            'message': 'charge of %s for %s failed: token=[Filtered], retry %d',
+            'params': ['ord_3', 'ada@example.test', '[Filtered]', 2],
+            'formatted': 'charge of ord_3 for ada@example.test failed: token=[Filtered], retry 2'})
+        self.assertEqual(first['message'], {'formatted': first['logentry']['formatted']})
+        self.assertEqual(second['logentry'], {'message': 'refused by %s', 'params': ['https://[Filtered]@db.test/pay'],
+                                              'formatted': 'refused by https://[Filtered]@db.test/pay'})
+        self.assertEqual(third['logentry'], {'message': SCRUBBED, 'params': [], 'formatted': SCRUBBED})
+        self.assertEqual([crumb['message'] for crumb in third['breadcrumbs']['values']],
+                         ['calling the gateway with [Filtered]', first['logentry']['formatted'],
+                          second['logentry']['formatted']])
+        for event in (first, second, third):
+            self.assert_no_secrets(event)
+
+
+def _leaves(value, path=''):
+    """Every (path, scalar) in a JSON-like value."""
+    if isinstance(value, dict):
+        for key, item in value.items():
+            yield from _leaves(item, '%s.%s' % (path, key))
+    elif isinstance(value, list):
+        for index, item in enumerate(value):
+            yield from _leaves(item, '%s[%d]' % (path, index))
+    else:
+        yield path, value
