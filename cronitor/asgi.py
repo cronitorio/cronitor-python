@@ -72,7 +72,7 @@ def _headers(asgi_scope):
 
 
 def request_path(asgi_scope):
-    root_path, path = asgi_scope.get('root_path', ''), asgi_scope.get('path', '')
+    root_path, path = asgi_scope.get('root_path', ''), web.path_only(asgi_scope.get('path', ''))
     return path if path.startswith(root_path) else root_path + path
 
 

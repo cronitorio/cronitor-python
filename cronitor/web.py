@@ -21,6 +21,9 @@ def headers(pairs):
         lower = name.lower()
         if lower in ALWAYS_FILTERED_HEADERS or capture.is_sensitive(lower) or (not pii and lower in IP_HEADERS):
             result[name] = capture.FILTERED
+        elif lower == 'host' and isinstance(value, str):
+            # a server can fill Host from an absolute-form request target: http://user:password@host/path
+            result[name] = value.rpartition('@')[2]
         else:
             result[name] = value
     return result
@@ -42,7 +45,31 @@ def scrubbed(value, depth=0):
     return value
 
 
+_ABSOLUTE_URL = re.compile(r'[A-Za-z][A-Za-z0-9+.-]*://')
 _QUERY_SEPARATOR = re.compile('([&;])')
+
+
+def filtered_url(url):
+    """``url`` without userinfo and without fragment, and with its query string filtered by parameter name."""
+    if not url or not isinstance(url, str):
+        return url
+    base, mark, query = url.split('#', 1)[0].partition('?')
+    scheme, separator, rest = base.partition('://')
+    if separator:
+        authority, slash, path = rest.partition('/')
+        base = scheme + separator + authority.rpartition('@')[2] + slash + path
+    return base + mark + filtered_query(query)
+
+
+def path_only(path):
+    """``path`` itself, or only its path when it is a whole URL. A server hands an absolute-form request
+    target (``GET http://user:password@host/path HTTP/1.1``) on as the path."""
+    if not isinstance(path, str) or not _ABSOLUTE_URL.match(path):
+        return path
+    rest = path.split('://', 1)[1]
+    for mark in '#?':
+        rest = rest.split(mark, 1)[0]
+    return '/' + rest.partition('/')[2]
 
 
 def filtered_query(query):
@@ -50,10 +77,11 @@ def filtered_query(query):
 
     Names, order and every other value stay as received. A credential inside another value, as in
     ``next=/cb?token=...``, is replaced too; when it only shows after decoding, the whole value is.
+    A fragment is cut: it is not part of a query string, and an absolute-form request target can carry one.
     """
     if not query or not isinstance(query, str):
         return query
-    pieces = _QUERY_SEPARATOR.split(query)
+    pieces = _QUERY_SEPARATOR.split(query.split('#', 1)[0])
     for index in range(0, len(pieces), 2):
         name, equals, value = pieces[index].partition('=')
         if not value:
@@ -97,8 +125,9 @@ def client_ip(forwarded_for, remote_addr):
 
 def request(url, method, query_string, header_pairs, cookie_header=None, remote_addr=None, env=None,
             cookie_values=None):
-    """The event ``request`` dict. Cookies and the client address only with ``send_default_pii``."""
-    data = {'url': url, 'method': method, 'query_string': filtered_query(query_string),
+    """The event ``request`` dict. Cookies and the client address only with ``send_default_pii``.
+    The URL is sent without userinfo and fragment, the query string with sensitive values replaced."""
+    data = {'url': filtered_url(url), 'method': method, 'query_string': filtered_query(query_string),
             'headers': headers(header_pairs), 'env': dict(env or {})}
     if cronitor.send_default_pii:
         if remote_addr:

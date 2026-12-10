@@ -73,8 +73,11 @@ def request_url(environ):
         scheme = environ.get('wsgi.url_scheme', 'http')
         if port and (scheme, port) not in (('http', '80'), ('https', '443')):
             host = '%s:%s' % (host, port)
-    return '%s://%s%s%s' % (environ.get('wsgi.url_scheme', 'http'), host, environ.get('SCRIPT_NAME', ''),
-                            environ.get('PATH_INFO', ''))
+    return '%s://%s%s' % (environ.get('wsgi.url_scheme', 'http'), host, request_path(environ, ''))
+
+
+def request_path(environ, default='/'):
+    return environ.get('SCRIPT_NAME', '') + web.path_only(environ.get('PATH_INFO', default))
 
 
 def _header_pairs(environ):
@@ -88,8 +91,7 @@ def _header_pairs(environ):
 def _add_request(event, environ, raw=True):
     try:
         if raw:
-            event.setdefault('transaction', web.normalized_path(
-                environ.get('SCRIPT_NAME', '') + environ.get('PATH_INFO', '/')))
+            event.setdefault('transaction', web.normalized_path(request_path(environ)))
         event.setdefault('request', web.request(
             request_url(environ), environ.get('REQUEST_METHOD'), environ.get('QUERY_STRING', ''),
             _header_pairs(environ), None if raw else environ.get('HTTP_COOKIE'), environ.get('REMOTE_ADDR'),

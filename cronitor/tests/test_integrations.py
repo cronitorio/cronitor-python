@@ -452,6 +452,25 @@ class WSGITests(CaptureTestCase):
         self.assertEqual(after['tags'], {})
         self.assertNotIn('request', after)
 
+    def test_absolute_form_request_target_leaves_no_userinfo_in_the_event(self):
+        # GET http://ada:hunter2@shop.test/orders/42?page=2 HTTP/1.1: werkzeug puts the authority of the
+        # target into HTTP_HOST, wsgiref puts the whole target into PATH_INFO
+        from cronitor.wsgi import CronitorWSGIMiddleware
+
+        def app(environ, start_response):
+            raise ValueError('boom')
+
+        base = {'REQUEST_METHOD': 'GET', 'QUERY_STRING': 'page=2', 'SERVER_NAME': 'localhost', 'SERVER_PORT': '8000',
+                'wsgi.url_scheme': 'http'}
+        for target in ({'HTTP_HOST': 'ada:hunter2@shop.test', 'PATH_INFO': '/orders/42'},
+                       {'HTTP_HOST': 'shop.test', 'PATH_INFO': 'http://ada:hunter2@shop.test/orders/42'}):
+            with self.assertRaises(ValueError):
+                CronitorWSGIMiddleware(app)(dict(base, **target), lambda status, headers: None)
+        for event in self.flushed_events():
+            self.assertEqual(_found(event, 'hunter2'), [])
+            self.assertEqual((event['request']['url'], event['request']['headers']['Host'], event['transaction']),
+                             ('http://shop.test/orders/42', 'shop.test', '/orders/{id}'))
+
     def test_message_captured_in_a_request_has_the_request_and_only_its_own_tag_and_breadcrumb(self):
         from cronitor.wsgi import CronitorWSGIMiddleware
 
@@ -666,6 +685,24 @@ class ASGITests(CaptureTestCase):
         assert_request_message(self, second, '/health', 'http://shop.test/health', {}, [])
 
 
+    def test_absolute_form_request_target_leaves_no_userinfo_or_fragment_in_the_event(self):
+        # GET http://ada:hunter2@shop.test/orders/42?page=2#frag HTTP/1.1, as uvicorn hands it on
+        import asyncio
+        from cronitor.asgi import CronitorASGIMiddleware
+
+        async def app(asgi_scope, receive, send):
+            raise ValueError('asgi boom')
+
+        asgi_scope = {'type': 'http', 'method': 'GET', 'scheme': 'http', 'server': ('shop.test', 80),
+                      'path': 'http://ada:hunter2@shop.test/orders/42', 'query_string': b'page=2#secret-fragment',
+                      'headers': [(b'host', b'shop.test')]}
+        with self.assertRaises(ValueError):
+            asyncio.run(CronitorASGIMiddleware(app)(asgi_scope, None, None))
+        event = self.only_event()
+        self.assertEqual(_found(event, 'hunter2') + _found(event, 'secret-fragment'), [])
+        self.assertEqual((event['request']['url'], event['request']['query_string'], event['transaction']),
+                         ('http://shop.test/orders/42', 'page=2', '/orders/{id}'))
+
     def test_json_body_that_is_a_list_is_scrubbed(self):
         import asyncio
         from cronitor.asgi import CronitorASGIMiddleware
@@ -804,6 +841,23 @@ class FlaskTests(CaptureTestCase):
         self.assertEqual(events[3]['request']['data'],
                          {'amount': 5, 'payer': {'email': 'ada@example.test', 'token': '[Filtered]'}})
 
+
+    def test_absolute_form_request_target_leaves_no_userinfo_in_the_event(self):
+        import flask
+
+        app = flask.Flask('shop')
+
+        @app.get('/orders/<int:order_id>')
+        def show_order(order_id):
+            raise ValueError('boom')
+
+        with flask_integration_installed():
+            # what werkzeug's server makes of GET http://ada:hunter2@shop.test/orders/42 HTTP/1.1
+            app.test_client().get('/orders/42', headers={'Host': 'ada:hunter2@shop.test'})
+        event = self.only_event()
+        self.assertEqual(_found(event, 'hunter2'), [])
+        self.assertEqual((event['request']['url'], event['request']['headers']['Host']),
+                         ('http://shop.test/orders/42', 'shop.test'))
 
     def test_app_whose_wsgi_app_was_wrapped_before_install_still_gets_a_scope_per_request(self):
         import flask

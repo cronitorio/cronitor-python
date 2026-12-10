@@ -113,6 +113,45 @@ class QueryStringTests(unittest.TestCase):
         self.assertEqual(request['query_string'], 'code=[Filtered]&state=xyz&otp=[Filtered]')
 
 
+class UrlTests(unittest.TestCase):
+
+    def test_userinfo_and_fragment_are_removed_and_the_query_is_filtered(self):
+        for url, expected in (
+                ('https://shop.test/orders/42', 'https://shop.test/orders/42'),
+                ('https://ada:hunter2@shop.test/orders/42', 'https://shop.test/orders/42'),
+                ('https://ada@shop.test:8443/orders', 'https://shop.test:8443/orders'),
+                ('http://a:b@c:d@shop.test/x', 'http://shop.test/x'),
+                ('https://ada:hunter2@shop.test', 'https://shop.test'),
+                ('https://shop.test/orders#access_token=t-1', 'https://shop.test/orders'),
+                ('https://ada:pw@shop.test/cb?code=c-1&page=2#frag', 'https://shop.test/cb?code=[Filtered]&page=2'),
+                ('/cb?token=t-1&page=2#frag', '/cb?token=[Filtered]&page=2'),
+                ('https://shop.test/mail/ada@example.test', 'https://shop.test/mail/ada@example.test'),
+                ('', ''),
+        ):
+            self.assertEqual(web.filtered_url(url), expected)
+        self.assertIsNone(web.filtered_url(None))
+
+    def test_a_fragment_is_cut_from_a_query_string(self):
+        self.assertEqual(web.filtered_query('page=2&q=shoes#access_token=t-1'), 'page=2&q=shoes')
+
+    def test_the_path_of_an_absolute_form_request_target(self):
+        for path, expected in (
+                ('/orders/42', '/orders/42'),
+                ('http://ada:hunter2@shop.test/orders/42', '/orders/42'),
+                ('https://shop.test', '/'),
+                ('http://shop.test/a#frag', '/a'),
+                ('*', '*'),
+                ('', ''),
+        ):
+            self.assertEqual(web.path_only(path), expected)
+
+    def test_the_request_block_has_no_userinfo_in_the_url_or_the_host_header(self):
+        request = web.request('http://ada:hunter2@shop.test/orders/42', 'GET', 'page=2#frag',
+                              [('Host', 'ada:hunter2@shop.test'), ('Accept', '*/*')])
+        self.assertEqual((request['url'], request['query_string'], request['headers']),
+                         ('http://shop.test/orders/42', 'page=2', {'Host': 'shop.test', 'Accept': '*/*'}))
+
+
 class ScrubTextTests(unittest.TestCase):
 
     def test_code_is_replaced_in_a_query_string_and_not_in_a_sentence(self):
