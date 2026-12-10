@@ -249,7 +249,7 @@ class CaptureExceptionTests(CaptureTestCase):
                                                 "(b'x-forwarded-for', [Filtered]), ('X-Api-Key', [Filtered])]")
         self.assertEqual(frame_vars['meta'], "{'HTTP_COOKIE': [Filtered], 'HTTP_X_API_KEY': [Filtered], "
                                              "'REMOTE_ADDR': [Filtered], 'PATH_INFO': '/orders'}")
-        self.assertEqual(frame_vars['payload'], "{'username': 'ada', 'login': {'password': [Filtered], 'otp': 123456}, "
+        self.assertEqual(frame_vars['payload'], "{'username': 'ada', 'login': {'password': [Filtered], 'otp': [Filtered]}, "
                                                 "'lines': [{'number': [Filtered]}]}")
         self.assertEqual(frame_vars['raw_body'], 'b\'{"username": "ada", "password": "[Filtered]"}\'')
         self.assertEqual(frame_vars['form'], "'username=ada&password=[Filtered]&next=/home'")

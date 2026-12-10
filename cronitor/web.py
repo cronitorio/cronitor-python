@@ -1,6 +1,7 @@
 """Request data shared by the web integrations, with the PII rules applied."""
 import re
 from http.cookies import SimpleCookie
+from urllib.parse import unquote_plus
 
 import cronitor
 from . import capture
@@ -41,6 +42,41 @@ def scrubbed(value, depth=0):
     return value
 
 
+_QUERY_SEPARATOR = re.compile('([&;])')
+
+
+def filtered_query(query):
+    """``query`` with the value of every parameter that has a sensitive name replaced.
+
+    Names, order and every other value stay as received. A credential inside another value, as in
+    ``next=/cb?token=...``, is replaced too; when it only shows after decoding, the whole value is.
+    """
+    if not query or not isinstance(query, str):
+        return query
+    pieces = _QUERY_SEPARATOR.split(query)
+    for index in range(0, len(pieces), 2):
+        name, equals, value = pieces[index].partition('=')
+        if not value:
+            continue
+        if capture.is_sensitive(_decoded(name)):
+            value = capture.FILTERED
+        else:
+            decoded = _decoded(value)
+            if decoded == value:
+                value = capture.scrub_text(value)
+            elif capture.scrub_text(decoded) != decoded:
+                value = capture.FILTERED
+        pieces[index] = name + equals + value
+    return ''.join(pieces)
+
+
+def _decoded(text):
+    try:
+        return unquote_plus(text)
+    except Exception:
+        return text
+
+
 def cookies(header):
     jar = SimpleCookie()
     try:
@@ -62,8 +98,8 @@ def client_ip(forwarded_for, remote_addr):
 def request(url, method, query_string, header_pairs, cookie_header=None, remote_addr=None, env=None,
             cookie_values=None):
     """The event ``request`` dict. Cookies and the client address only with ``send_default_pii``."""
-    data = {'url': url, 'method': method, 'query_string': query_string, 'headers': headers(header_pairs),
-            'env': dict(env or {})}
+    data = {'url': url, 'method': method, 'query_string': filtered_query(query_string),
+            'headers': headers(header_pairs), 'env': dict(env or {})}
     if cronitor.send_default_pii:
         if remote_addr:
             data['env']['REMOTE_ADDR'] = remote_addr

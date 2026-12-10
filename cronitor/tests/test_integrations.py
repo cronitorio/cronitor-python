@@ -256,7 +256,7 @@ class DjangoTests(CaptureTestCase):
 
         with django_integration_installed():
             Client(raise_request_exception=False).post(
-                '/orders/123/checkout?coupon=FALL', {'amount': '5', 'password': 'pw'},
+                '/orders/123/checkout?coupon=FALL&token=t-1', {'amount': '5', 'password': 'pw'},
                 HTTP_AUTHORIZATION='Bearer secret', HTTP_X_FORWARDED_FOR='203.0.113.9',
                 HTTP_COOKIE='sessionid=abc')
         event = self.only_event()
@@ -264,7 +264,7 @@ class DjangoTests(CaptureTestCase):
         self.assertEqual(event['transaction'], '/orders/{order_id}/checkout')
         request = event['request']
         self.assertEqual((request['method'], request['url'], request['query_string']),
-                         ('POST', 'http://testserver/orders/123/checkout', 'coupon=FALL'))
+                         ('POST', 'http://testserver/orders/123/checkout', 'coupon=FALL&token=[Filtered]'))
         self.assertNotIn('data', request)
         for header in ('Authorization', 'X-Forwarded-For', 'Cookie'):
             self.assertEqual(request['headers'][header], '[Filtered]')
@@ -424,7 +424,7 @@ class WSGITests(CaptureTestCase):
             return body()
 
         environ = {'REQUEST_METHOD': 'GET', 'PATH_INFO': '/export/123/550e8400-e29b-41d4-a716-446655440000',
-                   'QUERY_STRING': 'q=1', 'SERVER_NAME': 'localhost',
+                   'QUERY_STRING': 'q=1&otp=123456', 'SERVER_NAME': 'localhost',
                    'SERVER_PORT': '8000', 'HTTP_HOST': 'shop.test', 'HTTP_AUTHORIZATION': 'Bearer secret',
                    'HTTP_COOKIE': 'sessionid=abc',
                    'REMOTE_ADDR': '203.0.113.9', 'wsgi.url_scheme': 'https'}
@@ -438,6 +438,7 @@ class WSGITests(CaptureTestCase):
         self.assertEqual(event['tags'], {'order': '123'})
         self.assertEqual(event['breadcrumbs']['values'][-1]['message'], 'streamed first chunk')
         self.assertEqual(event['request']['url'], 'https://shop.test/export/123/550e8400-e29b-41d4-a716-446655440000')
+        self.assertEqual(event['request']['query_string'], 'q=1&otp=[Filtered]')
         self.assertEqual(event['transaction'], '/export/{id}/{id}')
         self.assertEqual(event['exception']['values'][-1]['stacktrace']['frames'][0]['function'], 'body')
         self.assertEqual(event['request']['headers']['Authorization'], '[Filtered]')
@@ -560,8 +561,7 @@ class RequestSecretsInLocalsTests(CaptureTestCase):
                 headers={'Authorization': 'Bearer secret-token', 'Cookie': 'sessionid=abc123', 'X-Api-Key': 'key-1'},
                 environ_base={'REMOTE_ADDR': '203.0.113.9'})
         event = self.only_event()
-        self.assertEqual(event['request']['query_string'], 'token=abc123')
-        event['request']['query_string'] = ''
+        self.assertEqual(event['request']['query_string'], 'token=[Filtered]')
         self.assert_no_secrets(event)
         frame_vars = event['exception']['values'][-1]['stacktrace']['frames'][-1]['vars']
         self.assertTrue(frame_vars['request'].startswith('<'), frame_vars['request'])
@@ -613,7 +613,7 @@ class ASGITests(CaptureTestCase):
             pass
 
         asgi_scope = {'type': 'http', 'method': 'GET', 'scheme': 'http', 'path': '/users/42/orders/abc123def456abc123',
-                      'query_string': b'', 'server': ('shop.test', 80), 'client': ('203.0.113.9', 5000),
+                      'query_string': b'page=2&code=c-1', 'server': ('shop.test', 80), 'client': ('203.0.113.9', 5000),
                       'headers': [(b'host', b'shop.test'), (b'cookie', b'sessionid=abc'),
                                   (b'x-forwarded-for', b'198.51.100.7')]}
         with patch.object(cronitor, 'send_default_pii', True):
@@ -622,6 +622,7 @@ class ASGITests(CaptureTestCase):
         event = self.only_event()
         self.assertEqual(event['exception']['values'][-1]['mechanism'], {'type': 'asgi', 'handled': False})
         self.assertEqual(event['transaction'], '/users/{id}/orders/{id}')
+        self.assertEqual(event['request']['query_string'], 'page=2&code=[Filtered]')
         self.assertNotIn('cookies', event['request'])
         self.assertEqual(event['request']['env'], {'REMOTE_ADDR': '203.0.113.9'})
         self.assertNotIn('user', event)
@@ -940,14 +941,14 @@ class FastAPITests(CaptureTestCase):
         with patch.object(Starlette, '__call__', Starlette.__call__):
             starlette_integration.install()
             TestClient(app, raise_server_exceptions=False).post(
-                '/orders/123?coupon=FALL', json={'amount': 5, 'payer': {'api_key': 'k', 'numbers': ['4242424242424242']}},
+                '/orders/123?coupon=FALL&pin=4321', json={'amount': 5, 'payer': {'api_key': 'k', 'numbers': ['4242424242424242']}},
                 headers={'Cookie': 'sessionid=abc', 'X-Forwarded-For': '203.0.113.9'})
         event = self.only_event()
         self.assertEqual(event['exception']['values'][-1]['mechanism'], {'type': 'starlette', 'handled': False})
         self.assertEqual(event['transaction'], '/orders/{order_id}')
         self.assertEqual(event['tags'], {'order': '123'})
         self.assertEqual((event['request']['url'], event['request']['query_string']),
-                         ('http://testserver/orders/123', 'coupon=FALL'))
+                         ('http://testserver/orders/123', 'coupon=FALL&pin=[Filtered]'))
         self.assertNotIn('data', event['request'])
         for header in ('cookie', 'x-forwarded-for'):
             self.assertEqual(event['request']['headers'][header], '[Filtered]')

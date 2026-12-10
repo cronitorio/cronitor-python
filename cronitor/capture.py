@@ -54,6 +54,14 @@ FILTERED = '[Filtered]'
 SENSITIVE_KEYS = ('password', 'passwd', 'pwd', 'secret', 'token', 'api_key', 'apikey', 'auth', 'credential',
                   'session', 'csrf', 'xsrf', 'cookie', 'private_key', 'access_key', 'accesskey', 'jwt', 'bearer',
                   'signature', 'dsn', 'card', 'cvv', 'cvc', 'iban', 'ssn')
+# Short names of one-time codes. They are sensitive as a whole part of a name (otp, otp_code, user-pin,
+# userPin) and not inside a word: "shipping" and "ping" hold "pin".
+SENSITIVE_PARTS = frozenset(('otp', 'pin'))
+# The code of an OAuth or sign-in redirect. Only as the whole name of a parameter, field, header or
+# variable: status_code and postcode are not secrets.
+SENSITIVE_NAMES = frozenset(('code',))
+_CAMEL_BOUNDARY = re.compile(r'(?<=[a-z0-9])(?=[A-Z])')
+_NAME_PARTS = re.compile(r'[^a-z0-9]+')
 _CARD_NUMBER = re.compile(r'^\D?(\d[ -]?){12,18}\d\D?$')
 
 EVENT_LEVELS = {
@@ -211,8 +219,18 @@ def _ignored(exc_value):
 
 
 def is_sensitive(key):
-    key = _safe_str(key).lower()
-    return any(word in key for word in SENSITIVE_KEYS)
+    """True for the name of a header, query parameter, body field, cookie or variable whose value is never sent."""
+    key = _safe_str(key)
+    return key.lower() in SENSITIVE_NAMES or _has_sensitive_word(key)
+
+
+def _has_sensitive_word(name):
+    lower = name.lower()
+    if any(word in lower for word in SENSITIVE_KEYS):
+        return True
+    if not any(part in lower for part in SENSITIVE_PARTS):
+        return False
+    return not SENSITIVE_PARTS.isdisjoint(_NAME_PARTS.split(_CAMEL_BOUNDARY.sub('_', name).lower()))
 
 
 def _mark(exc_value, attribute, value):
@@ -533,7 +551,8 @@ def _request_marker(value):
 
 def scrub_text(text):
     """``text`` with credentials (``Bearer ...``) and the values of sensitive ``name=value`` or
-    ``"name": "value"`` pairs replaced, for strings that hold a raw header, query string or body."""
+    ``"name": "value"`` pairs replaced, for strings that hold a raw header, query string or body.
+    The names are those of ``is_sensitive``; ``code`` counts only as a query parameter (``?code=``)."""
     return _scrub_pairs(_CREDENTIALS.sub(FILTERED, text))
 
 
@@ -541,7 +560,7 @@ def _scrub_pairs(text):
     parts, done = [], 0
     for match in _PAIR_NAME.finditer(text):
         # a pair that starts inside a value that was just replaced is gone with it
-        if match.start() < done or not is_sensitive(match.group(1)):
+        if match.start() < done or not (_has_sensitive_word(match.group(1)) or _is_query_parameter(text, match)):
             continue
         value = _PAIR_VALUE.match(text, match.end())
         if value is not None:
@@ -551,6 +570,15 @@ def _scrub_pairs(text):
         return text
     parts.append(text[done:])
     return ''.join(parts)
+
+
+def _is_query_parameter(text, match):
+    """True for ``code=`` where a query string has its parameters: at the start or after ``?`` or ``&``.
+    In a sentence, "status code: 502" or "exit code=1", the word is not a parameter and its value stays."""
+    name = match.group(1)
+    start = match.start()
+    return (name.lower() in SENSITIVE_NAMES and match.end() - start == len(name) + 1 and text[match.end() - 1] == '='
+            and (start == 0 or text[start - 1] in '?&'))
 
 
 def _is_card_number(text):
