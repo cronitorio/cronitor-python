@@ -3,7 +3,7 @@
 Each request runs in its own scope. An exception that escapes a view is sent with the
 request, the user (only with ``cronitor.send_default_pii``) and the URL route as the
 transaction. The form fields a view has read are sent only with ``cronitor.send_default_pii``.
-SQL queries become breadcrumbs.
+SQL queries become breadcrumbs: the statement without its parameters and without the literals in it.
 """
 import re
 
@@ -47,11 +47,11 @@ def install():
     execute, executemany = CursorWrapper.execute, CursorWrapper.executemany
 
     def patched_execute(self, sql, params=None):
-        _query_breadcrumb(sql)
+        _query_breadcrumb(self, sql)
         return execute(self, sql, params)
 
     def patched_executemany(self, sql, param_list):
-        _query_breadcrumb(sql)
+        _query_breadcrumb(self, sql)
         return executemany(self, sql, param_list)
     CursorWrapper.execute, CursorWrapper.executemany = patched_execute, patched_executemany
 
@@ -109,9 +109,13 @@ def _on_request_exception(sender, request=None, **kwargs):
     capture._capture_exception(None, mechanism='django', handled=False)
 
 
-def _query_breadcrumb(sql):
+def _query_breadcrumb(cursor, sql):
+    """Keep the statement, never its parameters. Its literals are replaced when an event is built
+    (capture.sql_without_literals), not here on every query; the database says how to read a quote."""
     try:
-        scope.add_breadcrumb(message=capture._safe_str(sql), category='query')
+        vendor = getattr(getattr(cursor, 'db', None), 'vendor', None)
+        scope.add_breadcrumb(message=capture._safe_str(sql), category='query', type=capture.SQL_BREADCRUMB,
+                             data={capture.SQL_VENDOR: vendor} if isinstance(vendor, str) else None)
     except Exception:
         pass
 

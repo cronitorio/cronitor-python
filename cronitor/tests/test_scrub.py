@@ -85,6 +85,36 @@ ADDRESS_INPUTS = '''{
 }'''
 
 
+SQL_INPUTS = '''{
+    'opening quotes': "'a" * (size // 2),
+    'quotes only': "'" * size + 'x',
+    'escaped quotes': "'" + (chr(92) + "'") * (size // 2),
+    'backslashes': "'" + chr(92) * size,
+    'double quotes only': '"' * size + 'x',
+    'double quotes and words': 'a"' * (size // 2),
+    'backticks only': '`' * size + 'x',
+    'digits then a letter': '1' * size + 'a',
+    'dotted digits': '1.' * (size // 2),
+    'exponents': '1e+' * (size // 3),
+    'dashes only': '-' * size,
+    'comment openers': '/*' * (size // 2),
+    'a comment of stars': '/* ' + '*' * size,
+    'a comment of slashes': '/*' + '/ ' * (size // 2),
+    'dollar tags that never close': ' '.join('$t%d$' % n for n in range(size // 5)),
+    'dollar signs only': '$' * size,
+    'a dollar tag and its prefixes': '$' + 'a' * 50 + '$' + ('$' + 'a' * 49 + ' ') * (size // 51),
+    'hash signs': '#' * size,
+    'words and one quote': 'a ' * (size // 2) + '"',
+    'colons and digits': ':1' * (size // 2),
+    'the letter q': 'q' * size + "'",
+    'a string that does not end': "'" + 'a' * size,
+    'a string in double quotes that does not end': '"' + 'a' * size,
+    'a quoted name that does not end': '`' + 'a' * size,
+    'a comment that does not end': '/*' + 'a' * size,
+    'the letters n and q': 'nq ' * (size // 3),
+}'''
+
+
 def hostile_timings(function, inputs):
     """Seconds that ``function`` takes on each of ``inputs``, both given as source text, in an interpreter
     of its own: a pattern that is not linear would not come back."""
@@ -390,6 +420,145 @@ class LogAddressTests(CaptureTestCase):
                           {'email': 'ada@example.test', 'ip_address': '203.0.113.9'}))
         self.assertEqual(message['breadcrumbs']['values'][0]['message'], 'picked relay fe80::1 for ada@example.test')
         self.assertEqual(exception['exception']['values'][0]['value'], 'no mailbox ada@example.test at 203.0.113.9')
+
+
+class SqlLiteralTests(unittest.TestCase):
+    """The SQL text of a query breadcrumb is sent without its literal values."""
+
+    def test_string_and_numeric_literals_become_question_marks(self):
+        for sql, expected in (
+                ("SELECT * FROM users WHERE email = 'ada@example.test' AND age > 30",
+                 'SELECT * FROM users WHERE email = ? AND age > ?'),
+                ("INSERT INTO t (a, b, c) VALUES ('x', 1.5, -2e10), ('y', .5, 0x1F), (1e-5, 1E+3, 7)",
+                 'INSERT INTO t (a, b, c) VALUES (?, ?, -?), (?, ?, ?), (?, ?, ?)'),
+                ('SELECT (1) AS "a" FROM "auth_user" LIMIT 21 OFFSET 40',
+                 'SELECT (?) AS "a" FROM "auth_user" LIMIT ? OFFSET ?'),
+                ("UPDATE t SET note = 'two\nlines' WHERE id = 7", 'UPDATE t SET note = ? WHERE id = ?'),
+                ("SELECT N'x', X'1F', DATE '2026-12-10', INTERVAL '1 day'", 'SELECT N?, X?, DATE ?, INTERVAL ?'),
+                ('SELECT a[1:2], ARRAY[1,2] FROM t', 'SELECT a[?:?], ARRAY[?,?] FROM t'),
+        ):
+            self.assertEqual(capture.sql_without_literals(sql), expected)
+
+    def test_a_doubled_quote_is_part_of_the_literal(self):
+        self.assertEqual(capture.sql_without_literals("SELECT 'it''s', 'a''', '', 'x' FROM t"), 'SELECT ?, ?, ?, ? FROM t')
+
+    def test_a_literal_that_does_not_end_takes_the_rest_of_the_statement(self):
+        self.assertEqual(capture.sql_without_literals("SELECT a FROM t WHERE b = 'unfinished AND c = 1"),
+                         'SELECT a FROM t WHERE b = ?')
+
+    def test_a_quote_after_a_backslash_ends_the_literal_or_not_so_the_rest_of_the_statement_is_replaced(self):
+        # MySQL reads \' as a quote inside the literal, PostgreSQL and SQLite as its end: both are covered
+        for sql in (r"SELECT 'it\'s', 'next' FROM t WHERE a = 1", r"SELECT 'C:\', 'next' FROM t WHERE a = 1",
+                    r"SELECT E'it\'s', 'next' FROM t WHERE a = 1"):
+            for vendor in (None, 'mysql', 'postgresql', 'sqlite'):
+                scrubbed = capture.sql_without_literals(sql, vendor)
+                self.assertEqual(scrubbed, 'SELECT E?' if ' E' in sql else 'SELECT ?')
+        # a backslash that is itself escaped, or stands before another character, leaves no doubt
+        self.assertEqual(capture.sql_without_literals(r"SELECT 'C:\\', 'a\nb', 'next' FROM t"), 'SELECT ?, ?, ? FROM t')
+
+    def test_identifiers_keywords_and_placeholders_are_kept(self):
+        for sql in ('SELECT "t1"."col2", t3.c4 FROM "t1" INNER JOIN t3 ON ("t1"."id" = t3.t1_id)',
+                    'SELECT `user2`.`first_name1` FROM `user2` WHERE `user2`.`id` = %s',
+                    'SELECT a FROM b WHERE c = %s AND d IN (%s, %s) AND e = %(name1)s',
+                    'SELECT a FROM b WHERE c = ? AND d = ?1 AND e = :name AND f = :1 AND g = $1 AND h = @p1',
+                    'SELECT "it\'s a ""column""" FROM "x"', 'SELECT a::int4, b::varchar FROM utf8mb4_t',
+                    'SAVEPOINT "s140_x1"', 'BEGIN', ''):
+            for vendor in (None, 'postgresql', 'sqlite', 'oracle'):
+                self.assertEqual(capture.sql_without_literals(sql, vendor), sql)
+
+    def test_a_quote_in_a_comment_does_not_hide_the_literal_after_it(self):
+        for sql, expected in (
+                ("SELECT 1 -- don't\nFROM t WHERE a = 'secret'", "SELECT ? -- don't\nFROM t WHERE a = ?"),
+                ("SELECT /* it's 'x' */ a FROM t WHERE b = 'secret'", "SELECT /* it's 'x' */ a FROM t WHERE b = ?"),
+                # a comment that does not end, or that holds another one (PostgreSQL nests them, MySQL does not)
+                ("SELECT a /* never closed 'x", 'SELECT a ?'),
+                ("SELECT a /* one /* two */ don't */ FROM t WHERE b = 'secret'", 'SELECT a ?'),
+        ):
+            for vendor in (None, 'mysql', 'postgresql'):
+                self.assertEqual(capture.sql_without_literals(sql, vendor), expected)
+
+    def test_a_double_quote_is_a_string_in_mysql_and_a_name_elsewhere(self):
+        sql = 'SELECT "ada@example.test", `name` FROM "t" WHERE a = "it\\"s"'
+        self.assertEqual(capture.sql_without_literals('SELECT "ada", `n` FROM t WHERE a = "b""c"', 'mysql'),
+                         'SELECT ?, `n` FROM t WHERE a = ?')
+        self.assertEqual(capture.sql_without_literals(sql, 'mysql'), 'SELECT ?, `name` FROM ? WHERE a = ?')
+        self.assertEqual(capture.sql_without_literals('SELECT "ada", `n` FROM t WHERE a = "b""c"', 'postgresql'),
+                         'SELECT "ada", `n` FROM t WHERE a = "b""c"')
+        # a name that does not end is not sent
+        self.assertEqual(capture.sql_without_literals('SELECT "unfinished FROM t WHERE a = 1'), 'SELECT ?')
+        self.assertEqual(capture.sql_without_literals('SELECT `unfinished FROM t WHERE a = 1', 'mysql'), 'SELECT ?')
+
+    def test_comments_of_mysql(self):
+        literal = capture.sql_without_literals
+        # "#" starts a comment in MySQL and is an operator in PostgreSQL
+        self.assertEqual(literal("SELECT 2 # don't\nFROM t WHERE a = 'secret'", 'mysql'), "SELECT ? # don't\nFROM t WHERE a = ?")
+        self.assertEqual(literal("SELECT d #> '{a,b}' FROM t WHERE a = 'secret'", 'postgresql'), 'SELECT d #> ? FROM t WHERE a = ?')
+        # "--" starts a comment in MySQL only before a space
+        self.assertEqual(literal('SELECT 5--3, 4 -- 3', 'mysql'), 'SELECT ?--?, ? -- 3')
+        self.assertEqual(literal('SELECT 5--3, 4', 'postgresql'), 'SELECT ?--3, 4')
+        # /*! ... */ is run by MySQL: it is statement text, not a comment
+        self.assertEqual(literal("SELECT /*!50001 'x', */ 5 FROM t", 'mysql'), 'SELECT /*!? ?, */ ? FROM t')
+
+    def test_dollar_quoted_strings_of_postgresql(self):
+        literal = capture.sql_without_literals
+        self.assertEqual(literal("SELECT $$it's$$, $tag$a $$ b$tag$, $1, 'x' FROM t", 'postgresql'), 'SELECT ?, ?, $1, ? FROM t')
+        self.assertEqual(literal('SELECT $$never closed FROM t', 'postgresql'), 'SELECT ?')
+        self.assertEqual(literal('SELECT a$b$c, $1 FROM t', 'postgresql'), 'SELECT a$b$c, $1 FROM t')
+
+    def test_the_alternative_quoting_of_oracle_takes_the_rest_of_the_statement(self):
+        literal = capture.sql_without_literals
+        self.assertEqual(literal("SELECT a, q'[it's]', 'next' FROM dual WHERE b = 1", 'oracle'), 'SELECT a, ?')
+        self.assertEqual(literal("SELECT a, Nq'!it's!' FROM dual", 'oracle'), 'SELECT a, ?')
+        self.assertEqual(literal("SELECT q, nq, faq FROM seq WHERE q = 'x' AND faq = 2", 'oracle'),
+                         'SELECT q, nq, faq FROM seq WHERE q = ? AND faq = ?')
+
+    def test_the_patterns_are_linear_on_100_kb_of_hostile_text(self):
+        for vendor in ('None', '"mysql"', '"postgresql"', '"oracle"'):
+            timings = hostile_timings('lambda text: capture.sql_without_literals(text, %s)' % vendor, SQL_INPUTS)
+            self.assertEqual({name: seconds for name, seconds in timings.items() if seconds > TIME_BOUND}, {}, vendor)
+            self.assertEqual(len(timings), 26)
+
+
+class SqlBreadcrumbTests(CaptureTestCase):
+    """A breadcrumb of the type "query" holds SQL: its literals are replaced when an event is built."""
+
+    def crumbs_of_a_message(self):
+        cronitor.capture_message('checked')
+        return [(crumb['message'], crumb.get('data')) for crumb in self.flushed_events()[-1]['breadcrumbs']['values']]
+
+    def test_a_query_breadcrumb_is_sent_without_literals_with_and_without_send_default_pii(self):
+        for pii in (False, True):
+            with patch.object(cronitor, 'send_default_pii', pii), cronitor.scope.isolated():
+                cronitor.add_breadcrumb(message="SELECT * FROM users WHERE email = 'ada@example.test' AND id = 42",
+                                        category='query', type='query')
+                cronitor.add_breadcrumb(message="left the queue of 'ada' after 42 seconds", category='app')
+                crumbs = self.crumbs_of_a_message()
+            self.assertEqual(crumbs, [('SELECT * FROM users WHERE email = ? AND id = ?', None),
+                                      ("left the queue of 'ada' after 42 seconds", None)])
+
+    def test_the_database_of_the_breadcrumb_says_what_a_double_quote_means(self):
+        sql = 'SELECT "name" FROM users WHERE "email" = "ada@example.test"'
+        with cronitor.scope.isolated():
+            for system in ('mysql', 'postgresql'):
+                cronitor.add_breadcrumb(message=sql, category='query', type='query', data={'db.system': system})
+            crumbs = self.crumbs_of_a_message()
+        self.assertEqual(crumbs, [('SELECT ? FROM users WHERE ? = ?', {'db.system': 'mysql'}),
+                                  (sql, {'db.system': 'postgresql'})])
+
+    def test_a_statement_cut_at_the_length_limit_loses_its_unfinished_literal(self):
+        sql = "SELECT * FROM t WHERE a IN (%s'ada@example.test')" % ("'x', " * 194)
+        self.assertGreater(len(sql), cronitor.scope.MAX_BREADCRUMB_MESSAGE_LENGTH)
+        self.assertIn("'a", sql[:cronitor.scope.MAX_BREADCRUMB_MESSAGE_LENGTH][-3:])
+        with cronitor.scope.isolated():
+            cronitor.add_breadcrumb(message=sql, category='query', type='query')
+            crumbs = self.crumbs_of_a_message()
+        self.assertEqual(crumbs, [('SELECT * FROM t WHERE a IN (%s?' % ('?, ' * 194), None)])
+
+    def test_credentials_in_what_is_left_are_still_replaced(self):
+        with cronitor.scope.isolated():
+            cronitor.add_breadcrumb(message='ALTER USER bob SET password = hunter2', type='query')
+            crumbs = self.crumbs_of_a_message()
+        self.assertEqual(crumbs, [('ALTER USER bob SET password = [Filtered]', None)])
 
 
 class ScrubTextTests(unittest.TestCase):

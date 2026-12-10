@@ -308,7 +308,11 @@ class DjangoTests(CaptureTestCase):
         self.assertNotIn('cookies', request)
         self.assertNotIn('REMOTE_ADDR', request['env'])
         self.assertNotIn('user', event)
-        self.assertEqual(event['breadcrumbs']['values'][-1]['category'], 'query')
+        self.assertEqual([(crumb['type'], crumb['category'], crumb['message'], crumb['data'])
+                          for crumb in event['breadcrumbs']['values']],
+                         [('query', 'query', 'SELECT ?', {'db.system': 'sqlite'}),
+                          ('query', 'query', 'SELECT ?, ?, %s FROM (SELECT ? AS n) AS t WHERE n = ?', {'db.system': 'sqlite'})])
+        self.assertEqual(_found(event, 'ada@example.test'), [])
 
     def test_form_fields_the_view_read_are_sent_only_with_send_default_pii(self):
         from django.test import Client
@@ -1142,6 +1146,7 @@ def checkout(request, order_id):
     request.POST.get('amount')
     with connection.cursor() as cursor:
         cursor.execute('SELECT 1')
+        cursor.execute("SELECT 'ada@example.test', 42, %s FROM (SELECT 7 AS n) AS t WHERE n = 7", ['bound'])
     raise ValueError('declined')
 
 

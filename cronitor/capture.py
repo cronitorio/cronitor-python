@@ -58,6 +58,9 @@ MAX_VAR_LENGTH = 256
 FILTERED = '[Filtered]'
 # the type of a breadcrumb made from a log record
 LOG_BREADCRUMB = 'log'
+# the type of a breadcrumb that holds an SQL statement, and where its data names the database
+SQL_BREADCRUMB = 'query'
+SQL_VENDOR = 'db.system'
 SENSITIVE_KEYS = ('password', 'passwd', 'pwd', 'secret', 'token', 'api_key', 'apikey', 'auth', 'credential',
                   'session', 'csrf', 'xsrf', 'cookie', 'private_key', 'access_key', 'accesskey', 'jwt', 'bearer',
                   'signature', 'dsn', 'card', 'cvv', 'cvc', 'iban', 'ssn')
@@ -335,6 +338,9 @@ def _scrubbed_breadcrumb(crumb):
             # the line was cut: drop its unfinished last word, which can be the first half of an address
             message = message[:message.rfind(' ') + 1] or message
         scrubbed = log_text(message)
+    elif crumb.get('type') == SQL_BREADCRUMB:
+        data = crumb.get('data')
+        scrubbed = scrub_text(sql_without_literals(message, data.get(SQL_VENDOR) if isinstance(data, dict) else None))
     else:
         scrubbed = scrub_text(message)
     return crumb if scrubbed == crumb['message'] else dict(crumb, message=scrubbed)
@@ -634,6 +640,69 @@ def log_text(text):
     application, not for an error tracker, and often names who did what from where."""
     text = scrub_text(text)
     return text if cronitor.send_default_pii else mask_addresses(text)
+
+
+def _sql_pattern(mysql=False, postgresql=False, oracle=False):
+    """One pattern for all of a statement. What the group ``keep`` matches is sent, any other match becomes ``?``.
+
+    No alternative can fail after a long match and then be tried again from the next character, so the
+    pattern is linear in the text: a string takes the rest of the text where it does not end, and what is
+    left of a comment or a quoted name that does not end is taken by the last alternative.
+    """
+    word = r'[^\W\d][\w$]*'                        # a keyword or a name: t1 and utf8mb4 are not numbers
+    plain = [r"(?![nN]?[qQ]')" + word if oracle else word,
+             r'`(?:[^`]|``)*`',                     # a quoted name
+             r'[\s,()=<>*;%!|&+~^\[\]{}@]+',
+             r'\.(?!\d)']
+    if not mysql:
+        plain.append(r'"(?:[^"]|"")*"')             # a quoted name; in MySQL a string
+    comment = r'/\*%s(?:[^*/]|\*(?!/)|/(?!\*))*\*/' % ('(?!!)' if mysql else '')     # not one that holds "/*"
+    keep = ['(?:%s)+' % '|'.join(plain),
+            r'--(?=\s|\Z)[^\n]*' if mysql else r'--[^\n]*',
+            comment,
+            r'(?<![\w$])[:$?]\d+']                  # a numbered placeholder: :1, $1, ?1
+    replace = [_sql_string("'"),
+               r'\.?\d[\w.]*(?:(?<=[eE])[+-]\d+)?']     # a number: 42, 1.5, .5, 2e-10, 0x1F
+    if mysql:
+        keep.append(r'\#[^\n]*')
+        replace.append(_sql_string('"'))
+    if oracle:
+        # q'[...]', q'{...}', q'!...!': the string ends at its own delimiter, so nothing after its start is sent
+        replace.append(r"[nN]?[qQ]'[\s\S]*")
+    if postgresql:
+        replace.append(r'\$(?P<tag>(?:[^\W\d]\w*)?)\$[\s\S]*?(?:\$(?P=tag)\$|\Z)')      # $$...$$, $tag$...$tag$
+    # a comment or a quoted name that does not end, a comment inside a comment: nothing after it is sent
+    replace.append(r'(?:/\*%s|["`])[\s\S]*' % ('(?!!)' if mysql else ''))
+    return re.compile('(?P<keep>%s)|%s' % ('|'.join(keep), '|'.join(replace)))
+
+
+def _sql_string(quote):
+    """A string in ``quote``. A doubled quote is part of it, and so is a backslash with the character after
+    it. A quote after a backslash ends the string in one database and not in another (and in MySQL that
+    is a setting): then, and where the string does not end, it takes the rest of the text."""
+    return r'%(q)s(?:[^%(q)s\\]+|%(q)s%(q)s|\\[^%(q)s])*(?:%(q)s|[\s\S]*)' % {'q': quote}
+
+
+_SQL = {None: _sql_pattern(), 'mysql': _sql_pattern(mysql=True), 'postgresql': _sql_pattern(postgresql=True),
+        'oracle': _sql_pattern(oracle=True)}
+SQL_LITERAL = '?'
+
+
+def sql_without_literals(sql, vendor=None):
+    """The SQL statement ``sql`` with its string and numeric literals replaced by ``?``.
+
+    Names, keywords, placeholders (``%s``, ``?``, ``:name``, ``$1``) and comments are kept. ``vendor`` is
+    the database as Django names it: in ``mysql`` a double quote starts a string and ``#`` a comment, in
+    ``postgresql`` ``$$`` starts a string, in ``oracle`` ``q'`` does. Where the text can be read in two ways
+    (a quote after a backslash, a comment in a comment) or a literal does not end, the rest of the
+    statement is replaced. A string in double quotes, which SQLite accepts where no column has that name,
+    is read as the name it should be, and kept.
+    """
+    return _SQL.get(vendor if isinstance(vendor, str) else None, _SQL[None]).sub(_sql_token, sql)
+
+
+def _sql_token(match):
+    return match.group('keep') or SQL_LITERAL
 
 
 def event_text(value, limit):
