@@ -56,6 +56,8 @@ MAX_SOURCE_BYTES = 5 * 1024 * 1024
 MAX_VARS = 50
 MAX_VAR_LENGTH = 256
 FILTERED = '[Filtered]'
+# the type of a breadcrumb made from a log record
+LOG_BREADCRUMB = 'log'
 SENSITIVE_KEYS = ('password', 'passwd', 'pwd', 'secret', 'token', 'api_key', 'apikey', 'auth', 'credential',
                   'session', 'csrf', 'xsrf', 'cookie', 'private_key', 'access_key', 'accesskey', 'jwt', 'bearer',
                   'signature', 'dsn', 'card', 'cvv', 'cvc', 'iban', 'ssn')
@@ -328,8 +330,14 @@ def _scrubbed_breadcrumb(crumb):
     message = crumb.get('message') if isinstance(crumb, dict) else None
     if not isinstance(message, str):
         return crumb
-    scrubbed = scrub_text(message)
-    return crumb if scrubbed == message else dict(crumb, message=scrubbed)
+    if crumb.get('type') == LOG_BREADCRUMB:
+        if len(message) >= scope.MAX_BREADCRUMB_MESSAGE_LENGTH and not cronitor.send_default_pii:
+            # the line was cut: drop its unfinished last word, which can be the first half of an address
+            message = message[:message.rfind(' ') + 1] or message
+        scrubbed = log_text(message)
+    else:
+        scrubbed = scrub_text(message)
+    return crumb if scrubbed == crumb['message'] else dict(crumb, message=scrubbed)
 
 
 _contexts = None
@@ -584,6 +592,48 @@ def scrub_text(text):
     if '@' in text:
         text = _URL_USERINFO.sub('://%s@' % FILTERED, text)
     return _scrub_pairs(text)
+
+
+# E-mail and IP addresses. Each pattern can only start where no character of its own kind comes before,
+# and the IP patterns have bounded repeats, so all of them are linear in the text.
+_EMAIL = re.compile(r'(?<![\w.%+-])[\w.%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}(?![A-Za-z0-9-])')
+# four numbers with dots, not part of a longer dotted number: 1.2.3 and 1.2.3.4.5 are versions
+_IPV4 = re.compile(r'(?<![\w.])(?:\d{1,3}\.){3}\d{1,3}(?!\w)(?!\.\d)')
+_HEX_GROUP = '[0-9A-Fa-f]{1,4}'
+_IPV6_FULL = re.compile(r'(?<![\w:])(?:%s:){7}%s(?![\w:])' % (_HEX_GROUP, _HEX_GROUP))
+_IPV6_SHORT = re.compile(r'(?<![\w:])(?:%s(?::%s){0,6})?::(?:%s(?::%s){0,6})?(?![\w:])' % ((_HEX_GROUP,) * 4))
+
+
+def mask_addresses(text):
+    """``text`` with e-mail addresses and IPv4 and IPv6 addresses replaced.
+
+    A time (``12:34:56``), a version (``1.2.3``) and a name in code (``Foo::Bar``, ``Dead::Beef``) are not
+    addresses: the short form of IPv6 only counts with a digit in it or with three groups or more.
+    """
+    if '@' in text:
+        text = _EMAIL.sub(FILTERED, text)
+    if '.' in text:
+        text = _IPV4.sub(FILTERED, text)
+    if ':' in text:
+        text = _IPV6_FULL.sub(FILTERED, text)
+        if '::' in text:
+            text = _IPV6_SHORT.sub(_masked_ipv6, text)
+    return text
+
+
+def _masked_ipv6(match):
+    groups = [group for group in match.group(0).split(':') if group]
+    if len(groups) >= 3 or any(char.isdigit() for group in groups for char in group):
+        return FILTERED
+    return match.group(0)
+
+
+def log_text(text):
+    """``text`` from the application's log as it may be sent: credentials replaced, and without
+    ``send_default_pii`` e-mail and IP addresses too. A log line is written for the people who run the
+    application, not for an error tracker, and often names who did what from where."""
+    text = scrub_text(text)
+    return text if cronitor.send_default_pii else mask_addresses(text)
 
 
 def event_text(value, limit):

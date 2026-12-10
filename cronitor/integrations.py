@@ -130,8 +130,10 @@ def handle_record(record):
         if event_level is not None and record.levelno >= event_level:
             _record_event(record)
         if breadcrumb_level is not None and record.levelno >= breadcrumb_level:
+            # capture.log_text() is applied to breadcrumbs of this type when an event is built, not here
+            # for every line that is logged
             scope.add_breadcrumb(message=_formatted(record), category=name, level=_level(record.levelno),
-                                 type='log')
+                                 type=capture.LOG_BREADCRUMB)
     except Exception:
         pass
     finally:
@@ -153,7 +155,8 @@ def _param(value):
 
 
 def _scrubbed_params(params, formatted, scrubbed):
-    """``params`` without the credentials that were replaced in the formatted message.
+    """``params`` without the credentials, and without ``send_default_pii`` the e-mail and IP addresses,
+    that were replaced in the formatted message.
 
     A parameter that is a credential by its place only, as in ``'token=%s' % token``, is the text that
     stands in ``formatted`` and no longer in ``scrubbed``.
@@ -162,11 +165,11 @@ def _scrubbed_params(params, formatted, scrubbed):
     for param in params:
         text = param if isinstance(param, str) else capture._safe_str(param)
         if scrubbed != formatted and text and text in formatted and text not in scrubbed:
-            param = capture.scrub_text(text)
+            param = capture.log_text(text)
             if param == text:
                 param = capture.FILTERED
         elif isinstance(param, str):
-            param = capture.scrub_text(param)
+            param = capture.log_text(param)
         result.append(param)
     return result
 
@@ -174,11 +177,12 @@ def _scrubbed_params(params, formatted, scrubbed):
 def _record_event(record):
     params = record.args if isinstance(record.args, (tuple, list)) else ([record.args] if record.args else [])
     formatted = capture._truncate(_formatted(record), capture.MAX_MESSAGE_LENGTH + capture.MAX_VAR_LENGTH)
-    scrubbed = capture.scrub_text(formatted)
+    scrubbed = capture.log_text(formatted)
+    template = capture._truncate(capture._safe_str(record.msg), capture.MAX_MESSAGE_LENGTH + capture.MAX_VAR_LENGTH)
     fields = {
         'logger': record.name,
         'logentry': {
-            'message': capture.event_text(record.msg, capture.MAX_MESSAGE_LENGTH),
+            'message': capture._truncate(capture.log_text(template), capture.MAX_MESSAGE_LENGTH),
             'params': _scrubbed_params([_param(p) for p in list(params)[:MAX_LOG_PARAMS]], formatted, scrubbed),
             'formatted': capture._truncate(scrubbed, capture.MAX_MESSAGE_LENGTH),
         },

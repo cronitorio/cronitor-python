@@ -67,6 +67,24 @@ URL_INPUTS = '''{
 }'''
 
 
+ADDRESS_INPUTS = '''{
+    'letters only': 'a' * size,
+    'a long local part without a domain': 'a.' * (size // 2) + '@',
+    'local parts without a domain': 'a@' * (size // 2),
+    'a domain without an ending': 'a@' + 'b.' * (size // 2),
+    'domains without an ending': 'a@b.' * (size // 4),
+    'at signs only': '@' * size,
+    'dots only': '.' * size,
+    'dotted numbers without an end': '1.' * (size // 2),
+    'three part numbers': '1.2.3 ' * (size // 6),
+    'colons only': ':' * size,
+    'groups of one digit': '1:' * (size // 2),
+    'groups of letters': 'ab:' * (size // 3),
+    'double colons': 'a::' * (size // 3),
+    'hex digits only': 'f' * size,
+}'''
+
+
 def hostile_timings(function, inputs):
     """Seconds that ``function`` takes on each of ``inputs``, both given as source text, in an interpreter
     of its own: a pattern that is not linear would not come back."""
@@ -265,6 +283,115 @@ class HeaderTests(WithPii):
         self.assertEqual(set(sent.values()), {'[Filtered]'})
 
 
+class MaskAddressesTests(unittest.TestCase):
+    """E-mail and IP addresses, which are masked in text that comes from the application's log."""
+
+    def test_email_and_ip_addresses_are_replaced(self):
+        for text, expected in (
+                ('mail to ada@example.test failed', 'mail to [Filtered] failed'),
+                ('<ada.lovelace+news@mail.example.co.uk>', '<[Filtered]>'),
+                ('user=ada@example.test ip=10.0.0.7', 'user=[Filtered] ip=[Filtered]'),
+                ('login from 203.0.113.9', 'login from [Filtered]'),
+                ('login from 203.0.113.9.', 'login from [Filtered].'),
+                ('peer 203.0.113.9:443 closed', 'peer [Filtered]:443 closed'),
+                ('"203.0.113.9, 198.51.100.7"', '"[Filtered], [Filtered]"'),
+                ('Chrome/120.0.0.0', 'Chrome/[Filtered]'),       # a four-part number: accepted
+                ('link-local fe80::1 answered', 'link-local [Filtered] answered'),
+                ('2001:db8::8a2e:370:7334', '[Filtered]'),
+                ('2001:0db8:85a3:0000:0000:8a2e:0370:7334', '[Filtered]'),
+                ('listening on [::1]:8080', 'listening on [[Filtered]]:8080'),
+                ('bound to ::1', 'bound to [Filtered]'),
+                ('ab:cd::ef', '[Filtered]'),                     # three groups
+                ('2001:db8::', '[Filtered]'),
+        ):
+            self.assertEqual(capture.mask_addresses(text), expected)
+
+    def test_what_is_not_an_address_is_not_changed(self):
+        for text in ('12:34:56', '2026-12-10 12:34:56,789 INFO', 'Foo::Bar', 'ActiveRecord::Base', 'Dead::Beef',
+                     '1.2.3', 'cronitor 4.10.0', '1.2.3.4.5', 'user@', '@host', 'ada@ example.test', '@property',
+                     'lodash@4.17.21', 'git@github', 'a::b::c', 'f64::MAX', 'std::vector<int>', '::', 'x::1y',
+                     'aa:bb:cc:dd:ee:ff', 'ratio 1:2', 'cronitor.capture:42', 'order 1234 of 5678', '',
+                     'File "app.py", line 3, in <module>'):
+            self.assertEqual(capture.mask_addresses(text), text)
+
+    def test_the_patterns_are_linear_on_100_kb_of_hostile_text(self):
+        timings = hostile_timings('capture.mask_addresses', ADDRESS_INPUTS)
+        self.assertEqual({name: seconds for name, seconds in timings.items() if seconds > TIME_BOUND}, {})
+        self.assertEqual(len(timings), 14)
+
+
+class LogAddressTests(CaptureTestCase):
+    """Without send_default_pii, e-mail and IP addresses in text from the application's log are masked."""
+
+    ADDRESSES = ('ada@example.test', '203.0.113.9', 'fe80::1')
+
+    def log_three_lines(self):
+        log = logging.getLogger('app.accounts')
+        with patch.object(logging.Logger, 'callHandlers', logging.Logger.callHandlers), \
+                patch.object(log, 'level', logging.INFO), patch.object(log, 'propagate', False), \
+                cronitor.scope.isolated():
+            integrations._install_logging()
+            log.info('sign-in of ada@example.test from 203.0.113.9')
+            log.error('could not mail %s (attempt %d, relay %s)', 'ada@example.test', 3, 'fe80::1')
+            try:
+                raise ValueError('no mailbox ada@example.test')
+            except ValueError:
+                log.exception('bounce for ada@example.test')
+        return self.flushed_events()
+
+    def test_log_breadcrumbs_and_events_made_from_log_records_are_masked(self):
+        message, exception = self.log_three_lines()
+        self.assertEqual(message['logentry'], {
+            'message': 'could not mail %s (attempt %d, relay %s)', 'params': ['[Filtered]', 3, '[Filtered]'],
+            'formatted': 'could not mail [Filtered] (attempt 3, relay [Filtered])'})
+        self.assertEqual(message['message'], {'formatted': 'could not mail [Filtered] (attempt 3, relay [Filtered])'})
+        self.assertEqual([crumb['message'] for crumb in exception['breadcrumbs']['values']],
+                         ['sign-in of [Filtered] from [Filtered]', 'could not mail [Filtered] (attempt 3, relay [Filtered])'])
+        self.assertEqual(exception['logentry']['formatted'], 'bounce for [Filtered]')
+        # the exception itself is not log text: the application raised it with this message
+        self.assertEqual(exception['exception']['values'][-1]['value'], 'no mailbox ada@example.test')
+        for address in self.ADDRESSES:
+            self.assertEqual(_found(message, address), [])
+
+    def test_nothing_is_masked_with_send_default_pii(self):
+        cronitor.send_default_pii = True
+        message, exception = self.log_three_lines()
+        self.assertEqual(message['logentry'], {
+            'message': 'could not mail %s (attempt %d, relay %s)', 'params': ['ada@example.test', 3, 'fe80::1'],
+            'formatted': 'could not mail ada@example.test (attempt 3, relay fe80::1)'})
+        self.assertEqual(exception['breadcrumbs']['values'][0]['message'],
+                         'sign-in of ada@example.test from 203.0.113.9')
+
+    def test_an_address_cut_in_half_at_the_end_of_a_long_log_line_is_not_sent(self):
+        log = logging.getLogger('app.accounts')
+        line = 'x' * 980 + ' mail for ada@example.test'       # a breadcrumb message is cut after 1000 characters
+        with patch.object(logging.Logger, 'callHandlers', logging.Logger.callHandlers), \
+                patch.object(log, 'level', logging.INFO), patch.object(log, 'propagate', False), \
+                cronitor.scope.isolated():
+            integrations._install_logging()
+            log.info(line)
+            cronitor.capture_message('after')
+        self.assertEqual(self.only_event()['breadcrumbs']['values'][0]['message'], 'x' * 980 + ' mail for ')
+
+    def test_text_the_application_sends_itself_is_not_masked(self):
+        with cronitor.scope.isolated():
+            cronitor.set_user({'email': 'ada@example.test', 'ip_address': '203.0.113.9'})
+            cronitor.add_breadcrumb(message='picked relay fe80::1 for ada@example.test', category='mail')
+            cronitor.capture_message('bounce for ada@example.test from 203.0.113.9',
+                                     tags={'relay': 'fe80::1'}, extra={'to': 'ada@example.test'})
+            try:
+                raise ValueError('no mailbox ada@example.test at 203.0.113.9')
+            except ValueError as e:
+                cronitor.capture_exception(e)
+        message, exception = self.flushed_events()
+        self.assertEqual(message['message'], {'formatted': 'bounce for ada@example.test from 203.0.113.9'})
+        self.assertEqual((message['tags'], message['extra'], message['user']),
+                         ({'relay': 'fe80::1'}, {'to': 'ada@example.test'},
+                          {'email': 'ada@example.test', 'ip_address': '203.0.113.9'}))
+        self.assertEqual(message['breadcrumbs']['values'][0]['message'], 'picked relay fe80::1 for ada@example.test')
+        self.assertEqual(exception['exception']['values'][0]['value'], 'no mailbox ada@example.test at 203.0.113.9')
+
+
 class ScrubTextTests(unittest.TestCase):
 
     def test_code_is_replaced_in_a_query_string_and_not_in_a_sentence(self):
@@ -375,19 +502,26 @@ class EventTextTests(CaptureTestCase):
             log.error('refused by %s', 'https://ada:hunter2@db.test/pay')
             log.error(WITH_SECRETS)
         first, second, third = self.flushed_events()
+        # the e-mail and IP addresses of log text are masked as well, see LogAddressTests
         self.assertEqual(first['logentry'], {
             'message': 'charge of %s for %s failed: token=[Filtered], retry %d',
-            'params': ['ord_3', 'ada@example.test', '[Filtered]', 2],
-            'formatted': 'charge of ord_3 for ada@example.test failed: token=[Filtered], retry 2'})
+            'params': ['ord_3', '[Filtered]', '[Filtered]', 2],
+            'formatted': 'charge of ord_3 for [Filtered] failed: token=[Filtered], retry 2'})
         self.assertEqual(first['message'], {'formatted': first['logentry']['formatted']})
         self.assertEqual(second['logentry'], {'message': 'refused by %s', 'params': ['https://[Filtered]@db.test/pay'],
                                               'formatted': 'refused by https://[Filtered]@db.test/pay'})
-        self.assertEqual(third['logentry'], {'message': SCRUBBED, 'params': [], 'formatted': SCRUBBED})
+        masked = SCRUBBED.replace('ada@example.test', '[Filtered]').replace('203.0.113.9', '[Filtered]')
+        self.assertEqual(third['logentry'], {'message': masked, 'params': [], 'formatted': masked})
         self.assertEqual([crumb['message'] for crumb in third['breadcrumbs']['values']],
                          ['calling the gateway with [Filtered]', first['logentry']['formatted'],
                           second['logentry']['formatted']])
         for event in (first, second, third):
             self.assert_no_secrets(event)
+
+
+def _found(event, needle):
+    """Where ``needle`` is in ``event``. Source context is left out: it shows the literals of the test itself."""
+    return [path for path, value in _leaves(event) if needle in str(value) and 'context' not in path]
 
 
 def _leaves(value, path=''):
