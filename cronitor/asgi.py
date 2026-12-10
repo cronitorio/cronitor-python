@@ -1,8 +1,10 @@
 """ASGI middleware: each HTTP or websocket connection gets its own scope, and an
-exception that escapes the application is sent as unhandled."""
+exception that escapes the application is sent as unhandled. The JSON or form body the
+application read is sent only with ``cronitor.send_default_pii``."""
 import json
 from urllib.parse import parse_qsl
 
+import cronitor
 from . import capture, scope, web
 
 MAX_BODY_BYTES = 10 * 1024
@@ -19,13 +21,14 @@ class CronitorASGIMiddleware(object):
     async def __call__(self, asgi_scope, receive, send):
         if asgi_scope.get('type') not in ('http', 'websocket'):
             return await self.app(asgi_scope, receive, send)
-        body = _BodyRecorder(receive, asgi_scope)
+        # without send_default_pii the body is never sent, so no copy of it is kept either
+        body = _BodyRecorder(receive, asgi_scope) if cronitor.send_default_pii else None
         root_path = asgi_scope.get('root_path', '')
         with scope.isolated() as request_scope:
             (request_scope.fallbacks if self.raw else request_scope.processors).append(
                 lambda event: add_request(event, asgi_scope, self.transaction, body, root_path, self.raw))
             try:
-                return await self.app(asgi_scope, body.receive, send)
+                return await self.app(asgi_scope, receive if body is None else body.receive, send)
             except Exception as e:
                 capture._capture_exception(e, mechanism=self.mechanism, handled=False)
                 raise
@@ -96,7 +99,7 @@ def add_request(event, asgi_scope, transaction=None, body=None, root_path='', ra
             request_url(asgi_scope, headers), asgi_scope.get('method', 'GET' if asgi_scope.get('type') == 'http' else None),
             query.decode('latin-1') if isinstance(query, bytes) else query, headers.items(),
             None if raw else headers.get('cookie'), client[0]))
-        data = body.data() if body is not None else None
+        data = body.data() if body is not None and cronitor.send_default_pii else None
         if data is not None and isinstance(event.get('request'), dict):
             event['request']['data'] = data
         user = asgi_scope.get('user')

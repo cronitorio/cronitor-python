@@ -2,8 +2,8 @@
 
 Requests run through the WSGI middleware, also for an app whose ``wsgi_app`` was wrapped in
 other middleware before ``init()``. An exception Flask turns into a 500 is sent
-as unhandled with the endpoint name as the transaction, and the form or JSON body when
-the app has already parsed it.
+as unhandled with the endpoint name as the transaction. The form or JSON body the app has
+already parsed is sent only with ``cronitor.send_default_pii``.
 """
 import contextvars
 import functools
@@ -81,10 +81,10 @@ def _add_flask_request(event, request):
         endpoint = request.endpoint
         if endpoint:
             event.setdefault('transaction', endpoint)
-        body = _parsed_body(request)
-        if body is not None and isinstance(event.get('request'), dict):
-            event['request']['data'] = body
         if cronitor.send_default_pii:
+            body = _parsed_body(request)
+            if body is not None and isinstance(event.get('request'), dict):
+                event['request']['data'] = body
             web.set_user(event, _login_user(), request.headers.get('X-Forwarded-For'), request.remote_addr)
     except Exception:
         pass

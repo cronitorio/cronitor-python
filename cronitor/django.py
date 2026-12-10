@@ -2,7 +2,8 @@
 
 Each request runs in its own scope. An exception that escapes a view is sent with the
 request, the user (only with ``cronitor.send_default_pii``) and the URL route as the
-transaction. SQL queries become breadcrumbs.
+transaction. The form fields a view has read are sent only with ``cronitor.send_default_pii``.
+SQL queries become breadcrumbs.
 """
 import re
 
@@ -151,7 +152,8 @@ def request_data(request):
                        meta.get('QUERY_STRING', ''), request.headers.items(), meta.get('HTTP_COOKIE'),
                        meta.get('REMOTE_ADDR'), {key: meta[key] for key in ('SERVER_NAME', 'SERVER_PORT') if key in meta},
                        cookie_values=request.COOKIES if cronitor.send_default_pii else None)
-    post = request.__dict__.get('_post')
+    # the request body is personal data: only with send_default_pii, like cookies and the user
+    post = request.__dict__.get('_post') if cronitor.send_default_pii else None
     if post:
         data['data'] = web.scrubbed({key: post.get(key) for key in post.keys()})
     return data

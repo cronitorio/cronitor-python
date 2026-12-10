@@ -265,13 +265,27 @@ class DjangoTests(CaptureTestCase):
         request = event['request']
         self.assertEqual((request['method'], request['url'], request['query_string']),
                          ('POST', 'http://testserver/orders/123/checkout', 'coupon=FALL'))
-        self.assertEqual(request['data'], {'amount': '5', 'password': '[Filtered]'})
+        self.assertNotIn('data', request)
         for header in ('Authorization', 'X-Forwarded-For', 'Cookie'):
             self.assertEqual(request['headers'][header], '[Filtered]')
         self.assertNotIn('cookies', request)
         self.assertNotIn('REMOTE_ADDR', request['env'])
         self.assertNotIn('user', event)
         self.assertEqual(event['breadcrumbs']['values'][-1]['category'], 'query')
+
+    def test_form_fields_the_view_read_are_sent_only_with_send_default_pii(self):
+        from django.test import Client
+
+        with django_integration_installed():
+            client = Client(raise_request_exception=False)
+            client.post('/orders/123/checkout', {'amount': '5', 'email': 'ada@example.test', 'password': 'pw'})
+            with patch.object(cronitor, 'send_default_pii', True):
+                client.post('/orders/123/checkout', {'amount': '5', 'email': 'ada@example.test', 'password': 'pw'})
+        default, with_pii = self.flushed_events()
+        self.assertNotIn('data', default['request'])
+        self.assertEqual(_found(default, 'ada@example.test'), [])
+        self.assertEqual(with_pii['request']['data'],
+                         {'amount': '5', 'email': 'ada@example.test', 'password': '[Filtered]'})
 
     def test_message_captured_in_a_view_has_the_request_and_only_its_own_tag_and_breadcrumb(self):
         from django.test import Client
@@ -667,10 +681,67 @@ class ASGITests(CaptureTestCase):
 
         asgi_scope = {'type': 'http', 'method': 'POST', 'scheme': 'http', 'path': '/users', 'query_string': b'',
                       'server': ('shop.test', 80), 'headers': [(b'content-type', b'application/json')]}
-        with self.assertRaises(ValueError):
-            asyncio.run(CronitorASGIMiddleware(app)(asgi_scope, receive, send))
+        with patch.object(cronitor, 'send_default_pii', True):
+            with self.assertRaises(ValueError):
+                asyncio.run(CronitorASGIMiddleware(app)(asgi_scope, receive, send))
         self.assertEqual(self.only_event()['request']['data'],
                          [{'username': 'ada', 'password': '[Filtered]'}, '[Filtered]'])
+
+    def test_body_is_neither_recorded_nor_sent_without_send_default_pii(self):
+        import asyncio
+        from cronitor.asgi import CronitorASGIMiddleware
+
+        handed_to_the_app = []
+
+        async def app(asgi_scope, receive, send):
+            handed_to_the_app.append(receive)
+            await receive()
+            raise ValueError('asgi boom')
+
+        async def receive():
+            return {'type': 'http.request', 'body': b'{"email": "ada@example.test", "password": "hunter2"}'}
+
+        async def send(message):
+            pass
+
+        def post():
+            asgi_scope = {'type': 'http', 'method': 'POST', 'scheme': 'http', 'path': '/users', 'query_string': b'',
+                          'server': ('shop.test', 80), 'headers': [(b'content-type', b'application/json')]}
+            with self.assertRaises(ValueError):
+                asyncio.run(CronitorASGIMiddleware(app)(asgi_scope, receive, send))
+
+        post()
+        with patch.object(cronitor, 'send_default_pii', True):
+            post()
+        default, with_pii = self.flushed_events()
+        self.assertNotIn('data', default['request'])
+        self.assertEqual(_found(default, 'ada@example.test'), [])
+        # without the option the app reads from the server directly: no copy of the body is kept
+        self.assertIs(handed_to_the_app[0], receive)
+        self.assertIsNot(handed_to_the_app[1], receive)
+        self.assertEqual(with_pii['request']['data'], {'email': 'ada@example.test', 'password': '[Filtered]'})
+
+    def test_body_recorded_with_send_default_pii_is_not_sent_once_the_option_is_off(self):
+        import asyncio
+        from cronitor.asgi import CronitorASGIMiddleware
+
+        async def app(asgi_scope, receive, send):
+            await receive()
+            cronitor.send_default_pii = False
+            raise ValueError('asgi boom')
+
+        async def receive():
+            return {'type': 'http.request', 'body': b'{"email": "ada@example.test"}'}
+
+        async def send(message):
+            pass
+
+        asgi_scope = {'type': 'http', 'method': 'POST', 'scheme': 'http', 'path': '/users', 'query_string': b'',
+                      'server': ('shop.test', 80), 'headers': [(b'content-type', b'application/json')]}
+        cronitor.send_default_pii = True
+        with self.assertRaises(ValueError):
+            asyncio.run(CronitorASGIMiddleware(app)(asgi_scope, receive, send))
+        self.assertNotIn('data', self.only_event()['request'])
 
 
 @unittest.skipUnless(HAS_FLASK, 'flask is not installed')
@@ -694,10 +765,43 @@ class FlaskTests(CaptureTestCase):
         self.assertEqual(event['exception']['values'][-1]['mechanism'], {'type': 'flask', 'handled': False})
         self.assertEqual(event['transaction'], 'checkout')
         self.assertEqual(event['request']['method'], 'POST')
-        self.assertEqual(event['request']['data'], {'amount': '5', 'password': '[Filtered]'})
+        self.assertNotIn('data', event['request'])
         for header in ('Authorization', 'X-Forwarded-For'):
             self.assertEqual(event['request']['headers'][header], '[Filtered]')
         self.assertNotIn('user', event)
+
+    def test_parsed_form_and_json_are_sent_only_with_send_default_pii(self):
+        import flask
+
+        app = flask.Flask('shop')
+
+        @app.post('/form')
+        def form():
+            flask.request.form.get('amount')
+            raise ValueError('declined')
+
+        @app.post('/json')
+        def as_json():
+            flask.request.get_json()
+            raise ValueError('declined')
+
+        def post_both():
+            client = app.test_client()
+            client.post('/form', data={'amount': '5', 'email': 'ada@example.test', 'password': 'pw'})
+            client.post('/json', json={'amount': 5, 'payer': {'email': 'ada@example.test', 'token': 't-1'}})
+
+        with flask_integration_installed():
+            post_both()
+            with patch.object(cronitor, 'send_default_pii', True):
+                post_both()
+        events = self.flushed_events()
+        for default in events[:2]:
+            self.assertNotIn('data', default['request'])
+            self.assertEqual(_found(default, 'ada@example.test'), [])
+        self.assertEqual(events[2]['request']['data'],
+                         {'amount': '5', 'email': 'ada@example.test', 'password': '[Filtered]'})
+        self.assertEqual(events[3]['request']['data'],
+                         {'amount': 5, 'payer': {'email': 'ada@example.test', 'token': '[Filtered]'}})
 
 
     def test_app_whose_wsgi_app_was_wrapped_before_install_still_gets_a_scope_per_request(self):
@@ -783,7 +887,7 @@ class FlaskTests(CaptureTestCase):
             flask.request.get_json()
             raise ValueError('rejected')
 
-        with flask_integration_installed():
+        with flask_integration_installed(), patch.object(cronitor, 'send_default_pii', True):
             app.test_client().post('/users', json=[{'username': 'ada', 'password': 'hunter2'}, '4242424242424242'])
         self.assertEqual(self.only_event()['request']['data'],
                          [{'password': '[Filtered]', 'username': 'ada'}, '[Filtered]'])
@@ -844,11 +948,37 @@ class FastAPITests(CaptureTestCase):
         self.assertEqual(event['tags'], {'order': '123'})
         self.assertEqual((event['request']['url'], event['request']['query_string']),
                          ('http://testserver/orders/123', 'coupon=FALL'))
-        self.assertEqual(event['request']['data'], {'amount': 5, 'payer': {'api_key': '[Filtered]', 'numbers': ['[Filtered]']}})
+        self.assertNotIn('data', event['request'])
         for header in ('cookie', 'x-forwarded-for'):
             self.assertEqual(event['request']['headers'][header], '[Filtered]')
         self.assertNotIn('user', event)
         self.assertEqual(event['exception']['values'][-1]['stacktrace']['frames'][0]['module'], 'starlette.applications')
+
+    def test_json_body_the_route_read_is_sent_only_with_send_default_pii(self):
+        import fastapi
+        from fastapi.testclient import TestClient
+        from starlette.applications import Starlette
+        from cronitor import starlette as starlette_integration
+
+        app = fastapi.FastAPI()
+
+        @app.post('/orders/{order_id}')
+        async def order(order_id: int, request: fastapi.Request):
+            await request.json()
+            raise ValueError('declined')
+
+        body = {'amount': 5, 'payer': {'email': 'ada@example.test', 'api_key': 'k', 'numbers': ['4242424242424242']}}
+        with patch.object(Starlette, '__call__', Starlette.__call__):
+            starlette_integration.install()
+            client = TestClient(app, raise_server_exceptions=False)
+            client.post('/orders/123', json=body)
+            with patch.object(cronitor, 'send_default_pii', True):
+                client.post('/orders/123', json=body)
+        default, with_pii = self.flushed_events()
+        self.assertNotIn('data', default['request'])
+        self.assertEqual(_found(default, 'ada@example.test'), [])
+        self.assertEqual(with_pii['request']['data'], {'amount': 5, 'payer': {
+            'email': 'ada@example.test', 'api_key': '[Filtered]', 'numbers': ['[Filtered]']}})
 
     def test_message_captured_in_an_endpoint_has_the_request_and_only_its_own_tag_and_breadcrumb(self):
         import asyncio
@@ -902,6 +1032,11 @@ def _leaves(value, path=''):
             yield from _leaves(item, '%s[%d]' % (path, index))
     else:
         yield path, value
+
+
+def _found(event, needle):
+    """Where ``needle`` is in ``event``. Source context is left out: it shows the literals of the test itself."""
+    return [path for path, value in _leaves(event) if needle in str(value) and 'context' not in path]
 
 
 def checkout(request, order_id):
