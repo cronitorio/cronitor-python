@@ -12,7 +12,7 @@ from unittest.mock import patch
 import requests
 
 import cronitor
-from cronitor import integrations
+from cronitor import ingest, integrations
 from cronitor.tests.test_capture import ENVELOPE_DSN, CaptureTestCase
 
 HAS_DJANGO = importlib.util.find_spec('django') is not None
@@ -206,6 +206,42 @@ class OwnTrafficTests(CaptureTestCase):
         event = self.only_event()
         self.assertEqual([(crumb['category'], crumb['message']) for crumb in event['breadcrumbs']['values']],
                          [('app.jobs', 'job started')])
+
+    def test_the_api_key_a_monitor_was_given_is_removed_from_a_captured_ping_failure(self):
+        from cronitor.monitor import retry_session
+        closed = socket.socket()
+        closed.bind(('127.0.0.1', 0))
+        port = closed.getsockname()[1]
+        closed.close()
+        cronitor.ingest_url = 'http://127.0.0.1:%d' % port
+        own_key, later_key = 'MONITOR-OWN-KEY-5678', 'MONITOR-LATER-KEY-9012'
+        self.addCleanup(ingest._known_keys.clear)
+        with patch.object(cronitor.Monitor, '_req', retry_session(retries=0, backoff_factor=0)):
+            monitor = cronitor.Monitor('m2', api_key=own_key)
+            for key in (own_key, later_key):
+                monitor.api_key = key
+                try:
+                    monitor.ping(state='run')
+                except requests.exceptions.ConnectionError as e:
+                    # the text of the failed request holds the ping URL, and so the key
+                    self.assertIn('/p/%s/m2' % key, str(e))
+                    cronitor.capture_exception(e)
+        events = self.flushed_events()
+        self.assertEqual(len(events), 2)
+        for event in events:
+            text = json.dumps(event)
+            self.assertNotIn(own_key, text)
+            self.assertNotIn(later_key, text)
+            self.assertIn('/p/[Filtered]/m2', event['exception']['values'][-1]['value'])
+
+    def test_only_the_newest_hundred_monitor_keys_are_remembered(self):
+        self.addCleanup(ingest._known_keys.clear)
+        for number in range(250):
+            cronitor.Monitor('m', api_key='tenant-key-%04d' % number)
+        cronitor.Monitor('m', api_key='short')         # too short to be replaced without garbling events
+        self.assertEqual(list(ingest._known_keys), ['tenant-key-%04d' % number for number in range(150, 250)])
+        cronitor.capture_message('tenant-key-0249 tenant-key-0000 rest-api-key')
+        self.assertEqual(self.only_event()['message']['formatted'], '[Filtered] tenant-key-0000 [Filtered]')
 
     def test_api_key_and_ingest_key_are_removed_from_all_event_text(self):
         cronitor.api_key = self.API_KEY

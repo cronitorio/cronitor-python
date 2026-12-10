@@ -44,6 +44,10 @@ EVENT_CONTENT_TYPE = 'application/json'
 FILTERED = '[Filtered]'
 # shorter values are not treated as keys: replacing them would only garble events
 MIN_KEY_LENGTH = 8
+# how many API keys given to Monitor objects are remembered, the newest ones
+MAX_KNOWN_KEYS = 100
+# those keys, oldest first (a dict for its order; the values mean nothing)
+_known_keys = {}
 
 _start_lock = threading.Lock()
 _own = threading.local()
@@ -203,7 +207,8 @@ def serialize_envelope(headers, items):
 def event_bytes(event):
     """The event as JSON bytes, trimmed to at most MAX_EVENT_BYTES when possible.
 
-    ``cronitor.api_key`` and ``cronitor.ingest_key`` are replaced wherever they appear in it.
+    ``cronitor.api_key``, ``cronitor.ingest_key`` and the API keys that Monitor objects were given are
+    replaced wherever they appear in it.
 
     An oversized event loses, until it fits: every frame's local variables, then its source context, then
     ``extra``, then the breadcrumbs, then the request body, then all but the last 20 frames of each
@@ -240,9 +245,30 @@ def event_bytes(event):
     return payload
 
 
+def remember_key(key):
+    """Have ``key`` replaced in events like ``cronitor.api_key``.
+
+    A Monitor can be given an API key of its own. It is in the URL of the monitor's pings, and so in the
+    text of the exception that a failed ping raises, which the application may capture or log.
+    """
+    try:
+        if isinstance(key, str) and len(key) >= MIN_KEY_LENGTH and key not in _known_keys:
+            _known_keys[key] = True
+            while len(_known_keys) > MAX_KNOWN_KEYS:
+                del _known_keys[next(iter(_known_keys))]
+    except (KeyError, RuntimeError, StopIteration):
+        pass        # another thread changed the dict meanwhile; it is trimmed again with the next key
+
+
 def _configured_keys():
-    return [key for key in (cronitor.api_key, cronitor.ingest_key)
-            if isinstance(key, str) and len(key) >= MIN_KEY_LENGTH]
+    """Every key to replace in an event, longest first so that no key is cut by a shorter one inside it."""
+    try:
+        known = list(_known_keys)
+    except RuntimeError:
+        known = []
+    keys = {key for key in [cronitor.api_key, cronitor.ingest_key] + known
+            if isinstance(key, str) and len(key) >= MIN_KEY_LENGTH}
+    return sorted(keys, key=len, reverse=True)
 
 
 def _without_keys(value, keys):

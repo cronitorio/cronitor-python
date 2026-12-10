@@ -8,7 +8,7 @@ from yaml.loader import SafeLoader
 
 
 import cronitor
-from .ingest import base_url, ingest_timeout, own_request
+from .ingest import base_url, ingest_timeout, own_request, remember_key
 from urllib3.util.retry import Retry
 from requests.adapters import HTTPAdapter
 
@@ -127,6 +127,8 @@ class Monitor(object):
     def __init__(self, key, api_key=None, api_version=None, env=None):
         self.key = key
         self.api_key = api_key or cronitor.api_key
+        # a key of its own must not reach an event inside the text of a failed ping, see ingest.remember_key
+        remember_key(self.api_key)
         self.api_verion = api_version or cronitor.api_version
         self.env = env or cronitor.environment
         self._data = None
@@ -230,6 +232,7 @@ class Monitor(object):
         }
 
     def _ping_api_url(self):
+        remember_key(self.api_key)      # again: api_key can be assigned after __init__
         return "{}/p/{}/{}".format(base_url(), self.api_key, self.key)
 
     @classmethod
