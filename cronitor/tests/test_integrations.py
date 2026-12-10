@@ -272,6 +272,19 @@ class DjangoTests(CaptureTestCase):
         self.assertNotIn('user', event)
         self.assertEqual(event['breadcrumbs']['values'][-1]['category'], 'query')
 
+    def test_message_captured_in_a_view_has_the_request_and_only_its_own_tag_and_breadcrumb(self):
+        from django.test import Client
+
+        with django_integration_installed():
+            for path in ('/orders/123/stock', '/stock'):
+                response = Client().get(path, HTTP_COOKIE='sessionid=cookie-secret',
+                                        HTTP_X_FORWARDED_FOR='198.51.100.7', REMOTE_ADDR='203.0.113.9')
+                self.assertEqual(response.status_code, 200)
+        first, second = self.flushed_events()
+        assert_request_message(self, first, '/orders/{order_id}/stock', 'http://testserver/orders/123/stock',
+                               {'order': '123'}, ['loaded order 123'])
+        assert_request_message(self, second, '/stock', 'http://testserver/stock', {}, [])
+
 
     def test_lazy_queryset_in_a_local_is_not_evaluated_by_the_capture(self):
         from django.contrib.auth.models import User
@@ -299,7 +312,7 @@ class DjangoTests(CaptureTestCase):
         self.assertEqual(frame_vars['pair'], '[<django.utils.functional.SimpleLazyObject>, '
                                              '<django.db.models.query.QuerySet>]')
 
-    def call_asgi(self, path):
+    def call_asgi(self, path, headers=()):
         """One GET through Django's real ASGI handler, as uvicorn or daphne would make it."""
         import asyncio
         from django.core.handlers.asgi import ASGIHandler
@@ -318,7 +331,7 @@ class DjangoTests(CaptureTestCase):
 
             asgi_scope = {'type': 'http', 'asgi': {'version': '3.0'}, 'http_version': '1.1', 'method': 'GET',
                           'scheme': 'http', 'path': path, 'raw_path': path.encode(), 'query_string': b'', 'root_path': '',
-                          'headers': [(b'host', b'testserver')], 'server': ('testserver', 80),
+                          'headers': [(b'host', b'testserver')] + list(headers), 'server': ('testserver', 80),
                           'client': ('203.0.113.9', 5000)}
             await ASGIHandler()(asgi_scope, receive, send)
             return sent
@@ -338,6 +351,16 @@ class DjangoTests(CaptureTestCase):
         self.assert_unhandled_django_event('/async/{item_id}', 'http://testserver/async/7')
         cronitor.capture_message('after the request')
         self.assertEqual(self.flushed_events()[-1]['tags'], {})
+
+    def test_message_captured_in_an_async_view_under_asgi_has_the_request_and_only_its_own_tag_and_breadcrumb(self):
+        headers = [(b'cookie', b'sessionid=cookie-secret'), (b'x-forwarded-for', b'198.51.100.7')]
+        with django_integration_installed():
+            for path in ('/async/orders/123/stock', '/async/stock'):
+                self.assertEqual(self.call_asgi(path, headers)[0]['status'], 200)
+        first, second = self.flushed_events()
+        assert_request_message(self, first, '/async/orders/{order_id}/stock',
+                               'http://testserver/async/orders/123/stock', {'order': '123'}, ['loaded order 123'])
+        assert_request_message(self, second, '/async/stock', 'http://testserver/async/stock', {}, [])
 
     def test_error_in_a_sync_streaming_response_under_asgi_is_unhandled_with_request(self):
         import warnings
@@ -825,6 +848,26 @@ def checkout(request, order_id):
     raise ValueError('declined')
 
 
+def low_stock(order_id=None):
+    """What the views of the message tests do: a tag and a breadcrumb when there is an order, then a warning."""
+    if order_id is not None:
+        cronitor.set_tag('order', str(order_id))
+        cronitor.add_breadcrumb(message='loaded order %d' % order_id)
+    cronitor.capture_message('stock is low', level='warning')
+
+
+def stock(request, order_id=None):
+    from django.http import HttpResponse
+    low_stock(order_id)
+    return HttpResponse('ok')
+
+
+async def async_stock(request, order_id=None):
+    from django.http import HttpResponse
+    low_stock(order_id)
+    return HttpResponse('ok')
+
+
 def download(request):
     from django.http import FileResponse
     return FileResponse(open(__file__, 'rb'))
@@ -859,5 +902,7 @@ def __getattr__(name):
     if name == 'urlpatterns':
         from django.urls import path
         return [path('orders/<int:order_id>/checkout', checkout), path('download', download),
-                path('async/<int:item_id>', async_item), path('stream', stream), path('astream', astream)]
+                path('async/<int:item_id>', async_item), path('stream', stream), path('astream', astream),
+                path('orders/<int:order_id>/stock', stock), path('stock', stock),
+                path('async/orders/<int:order_id>/stock', async_stock), path('async/stock', async_stock)]
     raise AttributeError(name)
