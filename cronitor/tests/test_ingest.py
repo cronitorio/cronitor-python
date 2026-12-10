@@ -12,6 +12,7 @@ from unittest.mock import patch
 import cronitor
 from cronitor import ingest
 from cronitor.tests.envelope_parser import FakeResponse, RecordingSend, parse_envelope
+from cronitor.tests.local_server import LocalServer
 
 FAKE_INGEST_KEY = 'ingest_key_1234'
 ENVELOPE_DSN = 'https://%s@cronitor.link/1' % FAKE_INGEST_KEY
@@ -661,6 +662,28 @@ class LocalCollectorTests(unittest.TestCase):
         method, path, _, _ = self.received[3]
         self.assertEqual(method, 'GET')
         self.assertTrue(path.startswith('/p/%s/local-job?' % FAKE_API_KEY), path)
+
+    def test_a_redirect_is_not_followed_and_is_logged_as_a_failed_send_without_the_key(self):
+        transport = ingest.Transport()
+        with LocalServer() as other_host:
+            for status in (301, 302, 303, 307, 308):
+                self.statuses.append((status, {'Location': other_host.url + '/moved-%d?to=elsewhere' % status}))
+            with self.assertLogs('cronitor.ingest', 'WARNING') as logs:
+                for number in range(5):
+                    transport.submit_event(_event('%032d' % number))
+                self.assertTrue(transport.flush(5.0))
+            # the ingest key and the event went to the configured host only
+            self.assertEqual(other_host.requests, [])
+        self.assertEqual([(method, path) for method, path, _, _ in self.received], [('POST', '/e')] * 5)
+        self.assertEqual(len(logs.output), 1)
+        self.assertIn('HTTP 301', logs.output[0])
+        self.assertIn('redirect', logs.output[0])
+        for secret in (FAKE_INGEST_KEY, 'moved-301', 'elsewhere'):
+            self.assertNotIn(secret, logs.output[0])
+        # a later send that succeeds is a success again, and the next failure is logged again
+        transport.submit_event(_event('6' * 32))
+        self.assertTrue(transport.flush(5.0))
+        self.assertFalse(transport._reported_send_failure)
 
     @unittest.skipUnless(hasattr(os, 'fork'), 'needs os.fork')
     def test_event_from_a_multiprocessing_child_is_sent_before_the_child_exits(self):

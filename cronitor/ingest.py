@@ -511,6 +511,10 @@ class Transport(object):
                 logger.error('Cronitor rejected the ingest key (HTTP %s). Check cronitor.ingest_key.', status)
         elif status >= 400:
             self._report_send_failure('Cronitor rejected an envelope with HTTP %s.', status)
+        elif status >= 300:
+            # not followed: the request holds the ingest key and the event, and the target is not ours to trust
+            self._report_send_failure('Cronitor did not send an envelope: %s answered with a redirect (HTTP %s), '
+                                      'which is never followed. Check cronitor.ingest_url.', url, status)
         else:
             self._reported_send_failure = False
 
@@ -524,7 +528,9 @@ class Transport(object):
         if self._session is None:
             from .monitor import retry_session
             self._session = retry_session(retries=SEND_RETRIES)
-        return self._session.post(url, data=data, headers=headers, timeout=timeout)
+        # A redirect is never followed. requests would send the X-Sentry-Auth header, and after a 307 or 308
+        # the event too, to whatever host the answer names.
+        return self._session.post(url, data=data, headers=headers, timeout=timeout, allow_redirects=False)
 
 
 _transport = Transport()
