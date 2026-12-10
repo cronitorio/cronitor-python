@@ -47,18 +47,48 @@ JobContext = namedtuple('JobContext', ['monitor', 'series', 'env'])
 _current_job = contextvars.ContextVar('cronitor_job', default=None)
 
 
+_current_trace = contextvars.ContextVar('cronitor_trace', default=None)
+_process_trace = None
+
+
+def current_trace_id():
+    """The trace id that joins the errors and log lines of this context.
+
+    A ``@cronitor.job`` run and a ``start_trace`` block each have their own; everything else in
+    the process shares one.
+    """
+    global _process_trace
+    trace_id = _current_trace.get()
+    if trace_id is None:
+        if _process_trace is None:
+            _process_trace = uuid.uuid4().hex
+        trace_id = _process_trace
+    return trace_id
+
+
+def start_trace(trace_id=None):
+    """Give this context its own trace id, for example one per request. Returns a token for ``end_trace``."""
+    return _current_trace.set(trace_id or uuid.uuid4().hex)
+
+
+def end_trace(token):
+    _current_trace.reset(token)
+
+
 def current_job():
     """The (monitor, series, env) of the enclosing ``@cronitor.job``, or None."""
     return _current_job.get()
 
 
 def bind_job(monitor, series, env):
-    """Bind captures in this context to a run. Returns a token for ``unbind_job``."""
-    return _current_job.set(JobContext(monitor, series, env))
+    """Bind captures in this context to a run, with a trace of its own. Returns a token for ``unbind_job``."""
+    return _current_job.set(JobContext(monitor, series, env)), start_trace()
 
 
 def unbind_job(token):
-    _current_job.reset(token)
+    job_token, trace_token = token
+    end_trace(trace_token)
+    _current_job.reset(job_token)
 
 
 # public API
@@ -193,6 +223,7 @@ def _base_event(level, monitor, series, tags, extra, fingerprint, env):
         'tags': event_tags,
         'extra': dict(extra or {}),
         'sdk': ingest.sdk_info(),
+        'contexts': {'trace': {'trace_id': current_trace_id(), 'span_id': uuid.uuid4().hex[:16]}},
     }
     if fingerprint is not None:
         parts = [fingerprint] if isinstance(fingerprint, str) else list(fingerprint)[:MAX_FINGERPRINT_PARTS]

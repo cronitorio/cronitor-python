@@ -11,9 +11,10 @@ import threading
 
 from .monitor import Monitor, YAML
 from .errors import ErrorApp, ErrorGroup
-from . import capture, ingest
+from . import capture, ingest, logs
 from .ingest import flush
-from .capture import capture_exception, capture_message
+from .capture import capture_exception, capture_message, start_trace, end_trace
+from .logs import log, LoggingHandler
 
 logger = logging.getLogger(__name__)
 logger.setLevel(logging.INFO)
