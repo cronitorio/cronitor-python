@@ -524,7 +524,7 @@ Additional settings:
 
 - `cronitor.ingest_key` (`CRONITOR_INGEST_KEY`): Error App ingest key used to capture exceptions and messages, and to send pings when no API key is set.
 - `cronitor.release` (`CRONITOR_RELEASE`): Release string attached to captured events.
-- `cronitor.ingest_url` (`CRONITOR_INGEST_URL`): The host that both telemetry pings and error events are sent to (default `https://ingest.monitor.io`). EU accounts set it to `https://eu.ingest.monitor.io`; `https://eu.cronitor.link` still works and is treated the same. A value without a scheme gets `https://`, and a path in the URL is kept. Pings go to `/p/<key>/<monitor>` and error envelopes to `/e` under this URL. The REST API (`https://cronitor.io/api`) is not affected.
+- `cronitor.ingest_url` (`CRONITOR_INGEST_URL`): The host that both telemetry pings and error events are sent to (default `https://ingest.monitor.io`). EU accounts set it to `https://eu.ingest.monitor.io`; `https://eu.cronitor.link` still works and is treated the same. A value without a scheme gets `https://`, and a path in the URL is kept. Pings go to `/p/<key>/<monitor>` and error envelopes to `/e` under this URL. The REST API (`https://monitor.io/api`) is not affected.
 - `cronitor.ingest_timeout` (`CRONITOR_INGEST_TIMEOUT`): Seconds allowed for each request to the ingest host, that is every telemetry ping and every error envelope (default `5`). A value that is not a positive number is ignored and 5 seconds is used.
 - `cronitor.timeout` (`CRONITOR_TIMEOUT`): Seconds allowed for calls to the Cronitor REST API (default `10`). It does not apply to pings or error envelopes.
 - `cronitor.capture_exceptions`: Module default for `@cronitor.job` auto-capture (default `True`).

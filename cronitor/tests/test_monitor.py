@@ -48,6 +48,7 @@ class MonitorTests(unittest.TestCase):
         mocked_put.return_value.status_code = 400
         with self.assertRaises(cronitor.APIValidationError):
              cronitor.Monitor.put(**MONITOR)
+        self.assertEqual(mocked_put.call_args[0][0], 'https://monitor.io/api/monitors')
 
     @patch('requests.get')
     def test_get_monitor_invalid_code(self, mocked_get):

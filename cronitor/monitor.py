@@ -340,8 +340,8 @@ class Monitor(object):
 
     @classmethod
     def _monitor_api_url(cls, key=None):
-        if not key: return "https://cronitor.io/api/monitors"
-        return "https://cronitor.io/api/monitors/{}".format(key)
+        if not key: return "https://monitor.io/api/monitors"
+        return "https://monitor.io/api/monitors/{}".format(key)
 
 def _ping_message(message):
     """The message of a ping as it is sent: its text with credentials replaced, as in the text of an event.
