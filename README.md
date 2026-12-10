@@ -542,7 +542,7 @@ cronitor.release = '2.4.1'
 
 An ingest key alone sends both errors and job pings: a ping is sent with the API key when one is set, and with the ingest key otherwise. Monitor sync (the `attributes` of `@cronitor.job`, celerybeat monitors, YAML config) and the REST API need an API key.
 
-A ping or an error event that gets no HTTP response (a DNS, connection or TLS failure, or a timeout) is sent to the next of Cronitor's hosts at once, and to each host once: pings go to `https://ingest.monitor.io`, then `https://cronitor.link`, then `https://cronitor.io`, and error events to the first two. With an EU `ingest_url` both go to `https://eu.ingest.monitor.io`, then `https://eu.cronitor.link`, and never to a US host. After a fallback host answers, requests start at that host for 5 minutes. Any other `ingest_url`, such as a proxy, is the only host tried.
+A ping or an error event that gets no HTTP response (a DNS, connection or TLS failure, or a timeout) is sent to the next of Cronitor's hosts at once, and to each host once: first `https://ingest.monitor.io`, then `https://cronitor.link`, then `https://monitor.io`. With an EU `ingest_url` it is `https://eu.ingest.monitor.io`, then `https://eu.cronitor.link`, and never a US host. After a fallback host answers, requests start at that host for 5 minutes. Any other `ingest_url`, such as a proxy, is the only host tried.
 
 ## Command Line Usage
 

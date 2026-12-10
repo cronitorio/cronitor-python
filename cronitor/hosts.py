@@ -9,14 +9,11 @@ import time
 
 import requests
 
-# in the order they are tried
-US_PING_HOSTS = ('https://ingest.monitor.io', 'https://cronitor.link', 'https://cronitor.io')
-# https://cronitor.io does not serve /e
-US_EVENT_HOSTS = US_PING_HOSTS[:2]
-# pings and error events alike; a request for the EU never goes to a US host
+# in the order they are tried; a request for the EU never goes to a US host
+US_HOSTS = ('https://ingest.monitor.io', 'https://cronitor.link', 'https://monitor.io')
 EU_HOSTS = ('https://eu.ingest.monitor.io', 'https://eu.cronitor.link')
 
-HOSTNAMES = frozenset(host.split('://')[1] for host in US_PING_HOSTS + EU_HOSTS)
+HOSTNAMES = frozenset(host.split('://')[1] for host in US_HOSTS + EU_HOSTS)
 
 # the request got no HTTP response: DNS, connection or TLS failure, or a timeout
 NO_RESPONSE = (requests.exceptions.ConnectionError, requests.exceptions.Timeout)
@@ -33,28 +30,28 @@ def one_attempt():
     return getattr(_walking, 'several_hosts', False)
 
 
-def _hosts(base, events):
+def _hosts(base):
     """Every base URL that a request for ``base`` can be sent to, in order."""
     configured = base.lower()
-    if configured in US_EVENT_HOSTS:
-        return US_EVENT_HOSTS if events else US_PING_HOSTS
+    # https://monitor.io as the ingest URL is a host of its own
+    if configured in US_HOSTS[:2]:
+        return US_HOSTS
     if configured in EU_HOSTS:
         return EU_HOSTS
     return (base,)
 
 
-def walk(base, send, events=False):
+def walk(base, send):
     """Call ``send(host)`` with each host for ``base`` in turn until one gives an HTTP response, and return it.
 
-    ``base`` is ``cronitor.ingest_url`` with a scheme and no trailing slash; ``events`` says the request
-    is an error event, not a ping. A response of any status ends the walk. When the last host gives no
-    response either, its exception is raised.
+    ``base`` is ``cronitor.ingest_url`` with a scheme and no trailing slash. A response of any status
+    ends the walk. When the last host gives no response either, its exception is raised.
 
     A host other than the first one that answers is remembered for REMEMBER_SECONDS: until then a walk
     tries it first and the other hosts after it. Another host that answers such a walk takes its place.
     """
     global _answered
-    hosts = _hosts(base, events)
+    hosts = _hosts(base)
     first = hosts[0]
     answered, at = _answered
     if answered in hosts and time.monotonic() - at < REMEMBER_SECONDS:

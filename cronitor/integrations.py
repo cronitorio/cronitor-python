@@ -231,7 +231,8 @@ def _install_httplib():
 
     def _telemetry(url):
         host = url.split('://', 1)[-1].split('/', 1)[0].rsplit('@', 1)[-1].split(':', 1)[0].lower()
-        return url.startswith(ingest.base_url()) or host in hosts.HOSTNAMES or host.endswith('.cronitor.io')
+        return (url.startswith(ingest.base_url()) or host in hosts.HOSTNAMES
+                or host == 'cronitor.io' or host.endswith('.cronitor.io'))
 
     http.client.HTTPConnection.putrequest = patched_putrequest
     http.client.HTTPConnection.getresponse = patched_getresponse

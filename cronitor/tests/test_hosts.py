@@ -8,7 +8,7 @@ import cronitor
 from cronitor import hosts, ingest
 from cronitor.tests.envelope_parser import FakeResponse
 
-US, LEGACY_US, API_HOST = 'https://ingest.monitor.io', 'https://cronitor.link', 'https://cronitor.io'
+US, LEGACY_US, LAST_US = 'https://ingest.monitor.io', 'https://cronitor.link', 'https://monitor.io'
 EU, LEGACY_EU = 'https://eu.ingest.monitor.io', 'https://eu.cronitor.link'
 
 
@@ -65,10 +65,10 @@ class HostWalkTests(unittest.TestCase):
         self.status = 503
         self.assertEqual(self.ping(), [US])
         self.down = {US, LEGACY_US}
-        self.assertEqual(self.ping(), [US, LEGACY_US, API_HOST])
+        self.assertEqual(self.ping(), [US, LEGACY_US, LAST_US])
 
     def test_an_eu_ingest_url_never_sends_to_a_us_host(self):
-        self.down = {US, LEGACY_US, API_HOST, EU, LEGACY_EU}
+        self.down = {US, LEGACY_US, LAST_US, EU, LEGACY_EU}
         for setting in (EU, 'EU.cronitor.link/'):
             cronitor.ingest_url = setting
             self.assertRaises(requests.exceptions.ConnectionError, self.ping)
@@ -77,10 +77,11 @@ class HostWalkTests(unittest.TestCase):
                 self.assertEqual(self.event(), [EU, LEGACY_EU])
 
     def test_a_custom_ingest_url_is_the_only_host(self):
-        cronitor.ingest_url = 'https://proxy.example.com/cronitor'
-        self.down = {cronitor.ingest_url}
-        self.assertRaises(requests.exceptions.ConnectionError, self.ping)
-        self.assertEqual([host for host, _ in self.sent], ['https://proxy.example.com/cronitor'])
+        for custom in ('https://proxy.example.com/cronitor', LAST_US, 'https://cronitor.io'):
+            cronitor.ingest_url = custom
+            self.down = {custom}
+            self.assertRaises(requests.exceptions.ConnectionError, self.ping)
+            self.assertEqual([host for host, _ in self.sent], [custom])
 
     def test_requests_start_at_the_fallback_host_that_answered_for_five_minutes(self):
         self.down = {US}
@@ -89,9 +90,9 @@ class HostWalkTests(unittest.TestCase):
         self.assertEqual(self.ping(), [LEGACY_US])
         self.assertEqual(self.event(), [LEGACY_US])
         self.down = {LEGACY_US, US}
-        self.assertEqual(self.ping(), [LEGACY_US, US, API_HOST])
-        self.down = {API_HOST}
-        self.assertEqual(self.ping(), [API_HOST, US])
+        self.assertEqual(self.ping(), [LEGACY_US, US, LAST_US])
+        self.down = {LAST_US}
+        self.assertEqual(self.ping(), [LAST_US, US])
         self.assertEqual(self.ping(), [US])
 
         self.down = {US}
@@ -102,12 +103,9 @@ class HostWalkTests(unittest.TestCase):
         hosts._answered = (answered, at - hosts.REMEMBER_SECONDS)
         self.assertEqual(self.ping(), [US, LEGACY_US])
 
-    def test_an_error_event_goes_to_the_next_host_and_never_to_the_rest_api_host(self):
+    def test_an_error_event_goes_through_the_same_hosts_as_a_ping(self):
         self.down = {US, LEGACY_US}
-        with self.assertLogs('cronitor.ingest', 'WARNING'):
-            self.assertEqual(self.event(), [US, LEGACY_US])
-        self.down = {US}
-        self.assertEqual(self.event(), [US, LEGACY_US])
+        self.assertEqual(self.event(), [US, LEGACY_US, LAST_US])
 
     def test_every_host_is_tried_once_when_none_gives_a_response(self):
         resolved = []
@@ -125,5 +123,4 @@ class HostWalkTests(unittest.TestCase):
             transport.submit_event({'event_id': 'a' * 32, 'level': 'error'})
             with self.assertLogs('cronitor.ingest', 'WARNING'):
                 self.assertTrue(transport.flush(5.0))
-        self.assertEqual(resolved, ['ingest.monitor.io', 'cronitor.link', 'cronitor.io',
-                                    'ingest.monitor.io', 'cronitor.link'])
+        self.assertEqual(resolved, ['ingest.monitor.io', 'cronitor.link', 'monitor.io'] * 2)

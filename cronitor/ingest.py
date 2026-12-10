@@ -27,7 +27,7 @@ from ._version import __version__
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_INGEST_URL = hosts.US_PING_HOSTS[0]
+DEFAULT_INGEST_URL = hosts.US_HOSTS[0]
 SDK_NAME = 'cronitor-python'
 SDK_VERSION = __version__
 
@@ -523,7 +523,7 @@ class Transport(object):
             return
         data, headers = gzip.compress(body, 6), request_headers(ingest_key)
         try:
-            response = hosts.walk(url[:-len(EVENT_PATH)], events=True, send=lambda host: self._send(
+            response = hosts.walk(url[:-len(EVENT_PATH)], lambda host: self._send(
                 host + EVENT_PATH, data, headers, ingest_timeout()))
         except Exception as e:
             self._report_send_failure('Cronitor could not send an envelope to %s: %s.', url, e)
