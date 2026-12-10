@@ -17,6 +17,7 @@ import platform
 import random
 import re
 import socket
+import stat
 import sys
 import sysconfig
 import traceback
@@ -48,6 +49,10 @@ MAX_CHAINED_EXCEPTIONS = 10
 MAX_FRAMES = 100
 MAX_LINE_LENGTH = 1000
 CONTEXT_LINES = 5
+# Source context is only read from a file with one of these endings, or from the script Python was started with.
+SOURCE_SUFFIXES = ('.py', '.pyw')
+# and only from a regular file of at most this size
+MAX_SOURCE_BYTES = 5 * 1024 * 1024
 MAX_VARS = 50
 MAX_VAR_LENGTH = 256
 FILTERED = '[Filtered]'
@@ -625,9 +630,36 @@ def _is_card_number(text):
     return total % 10 == 0
 
 
+def _is_source(path):
+    """True when the lines of ``path`` may be sent as source context.
+
+    The name comes from the code object, and whoever compiles code chooses it: ``compile(text, name, 'exec')``.
+    Flask's ``config.from_pyfile('settings.cfg')`` does that with a file of secrets. So a file is only read
+    when it is Python source by its name (``*.py``, ``*.pyw``), or is the script Python was started with,
+    which often has no extension; and only when it is a regular file of at most MAX_SOURCE_BYTES, because
+    linecache reads all of it and a pipe or a device would never end.
+    """
+    if path.startswith('<') and path.endswith('>'):
+        # not a file: linecache knows the lines only if the code that compiled them stored them there
+        return True
+    if not path.endswith(SOURCE_SUFFIXES) and not _is_main_script(path):
+        return False
+    try:
+        status = os.stat(path)
+    except OSError:
+        # not on disk under this name (a module inside a zip): linecache asks the module's loader
+        return True
+    return stat.S_ISREG(status.st_mode) and status.st_size <= MAX_SOURCE_BYTES
+
+
+def _is_main_script(path):
+    main = getattr(sys.modules.get('__main__'), '__file__', None)
+    return isinstance(main, str) and os.path.abspath(main) == os.path.abspath(path)
+
+
 def _source_context(path, lineno, module_globals):
     try:
-        lines = linecache.getlines(path, module_globals)
+        lines = linecache.getlines(path, module_globals) if _is_source(path) else []
     except Exception:
         lines = []
     if not lines or not lineno or lineno > len(lines):

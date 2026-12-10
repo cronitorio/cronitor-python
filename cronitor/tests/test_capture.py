@@ -4,11 +4,15 @@ import datetime
 import decimal
 import enum
 import json
+import linecache
 import logging
 import os
 import platform
 import re
 import socket
+import subprocess
+import sys
+import tempfile
 import unittest
 
 import requests
@@ -537,6 +541,114 @@ class CaptureExceptionTests(CaptureTestCase):
             self.assertEqual(frames[-1]['context_line'].strip(), "raise ValueError('bottom %d' % i)")
         self.assertTrue(event['extra']['_trimmed'].startswith(
             'local variables dropped; source context dropped; extra dropped; frames cut to the last '))
+
+
+MAIN_SCRIPT = r'''
+import gzip, json
+import cronitor
+from cronitor import ingest
+
+sent = []
+
+
+class Response(object):
+    status_code = 200
+    headers = {}
+
+
+ingest.set_transport(ingest.Transport(send=lambda url, data, headers, timeout: sent.append(data) or Response()))
+cronitor.ingest_key = 'a' * 32
+try:
+    raise ValueError('from the job')
+except ValueError as e:
+    cronitor.capture_exception(e)
+cronitor.flush(2)
+event = json.loads(gzip.decompress(sent[0]).split(b'\n')[2])
+print(json.dumps(event['exception']['values'][0]['stacktrace']['frames'][-1]))
+'''
+
+
+class SourceContextTests(CaptureTestCase):
+    """Source lines are only read from Python source files, so that a code object cannot name the file to send."""
+
+    CRAFTED = 'first = 1\nsecond = 2\nraise ValueError("crafted")\nfourth = 4\n'
+    NOT_SOURCE = 'SECRET-LINE-1\nSECRET-LINE-2\nSECRET-LINE-3\nSECRET-LINE-4\n'
+
+    def setUp(self):
+        super().setUp()
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.directory = directory.name
+        self.addCleanup(linecache.clearcache)
+
+    def write(self, name, text):
+        path = os.path.join(self.directory, name)
+        with open(path, 'w') as handle:
+            handle.write(text)
+        return path
+
+    def crash_frame(self, filename):
+        """The last frame of the event for code that says it comes from ``filename`` and raises on its line 3."""
+        try:
+            exec(compile(self.CRAFTED, filename, 'exec'), {'__name__': 'crafted', '__file__': filename})
+        except ValueError as e:
+            cronitor.capture_exception(e)
+        event = self.flushed_events()[-1]
+        frame = event['exception']['values'][0]['stacktrace']['frames'][-1]
+        self.assertEqual((frame['abs_path'], frame['lineno']), (filename, 3))
+        return frame, json.dumps(event)
+
+    def assert_no_context(self, frame):
+        self.assertEqual((frame['context_line'], frame['pre_context'], frame['post_context']), (None, [], []))
+
+    def test_a_file_that_is_not_python_source_is_not_read(self):
+        for name in ('settings.cfg', 'secrets.txt', 'id_rsa', 'page.html'):
+            frame, text = self.crash_frame(self.write(name, self.NOT_SOURCE))
+            self.assert_no_context(frame)
+            self.assertNotIn('SECRET-LINE', text)
+
+    def test_a_python_file_is_read(self):
+        frame, _ = self.crash_frame(self.write('job.py', self.CRAFTED))
+        self.assertEqual((frame['pre_context'], frame['context_line'], frame['post_context']),
+                         (['first = 1', 'second = 2'], 'raise ValueError("crafted")', ['fourth = 4']))
+
+    def test_a_python_file_over_the_size_limit_is_not_read(self):
+        path = self.write('generated.py', self.CRAFTED + '# padding\n' * 100)
+        with patch.object(capture, 'MAX_SOURCE_BYTES', os.path.getsize(path) - 1):
+            frame, _ = self.crash_frame(path)
+            self.assert_no_context(frame)
+        with patch.object(capture, 'MAX_SOURCE_BYTES', os.path.getsize(path)):
+            frame, _ = self.crash_frame(path)
+            self.assertEqual(frame['context_line'], 'raise ValueError("crafted")')
+
+    @unittest.skipUnless(hasattr(os, 'mkfifo'), 'needs os.mkfifo')
+    def test_something_that_is_not_a_regular_file_is_not_opened(self):
+        # opening a pipe for reading would block for as long as nothing writes to it
+        pipe = os.path.join(self.directory, 'pipe.py')
+        os.mkfifo(pipe)
+        self.assertFalse(capture._is_source(pipe))
+        self.assertFalse(capture._is_source(self.directory))
+        self.assertTrue(capture._is_source(self.write('real.py', self.CRAFTED)))
+
+    def test_source_that_was_never_a_file_is_still_shown_when_linecache_knows_it(self):
+        # what doctest, IPython and the interactive interpreter do for the code they compile
+        name = '<generated-by-the-test>'
+        linecache.cache[name] = (len(self.CRAFTED), None, self.CRAFTED.splitlines(True), name)
+        frame, _ = self.crash_frame(name)
+        self.assertEqual(frame['context_line'], 'raise ValueError("crafted")')
+        frame, _ = self.crash_frame('<string>')
+        self.assert_no_context(frame)
+
+    def test_the_script_python_was_started_with_is_read_whatever_its_name(self):
+        # a cron job is often a script without an extension: /usr/local/bin/nightly-backup
+        script = self.write('nightly-backup', MAIN_SCRIPT)
+        root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+        env = {name: value for name, value in os.environ.items() if not name.startswith('CRONITOR_')}
+        result = subprocess.run([sys.executable, script], env=dict(env, PYTHONPATH=root), capture_output=True,
+                                text=True, timeout=60)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        frame = json.loads(result.stdout)
+        self.assertEqual((frame['abs_path'], frame['context_line']), (script, "    raise ValueError('from the job')"))
 
 
 class CaptureMessageTests(CaptureTestCase):
