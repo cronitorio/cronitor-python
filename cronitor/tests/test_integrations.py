@@ -588,6 +588,44 @@ class ASGITests(CaptureTestCase):
         self.assertEqual(event['request']['env'], {'REMOTE_ADDR': '203.0.113.9'})
         self.assertNotIn('user', event)
 
+    def test_message_captured_in_a_request_has_the_request_and_only_its_own_tag_and_breadcrumb(self):
+        import asyncio
+        from cronitor.asgi import CronitorASGIMiddleware
+
+        async def app(asgi_scope, receive, send):
+            if asgi_scope['path'] != '/health':
+                cronitor.set_tag('order', '123')
+                cronitor.add_breadcrumb(message='loaded order 123')
+            cronitor.capture_message('stock is low', level='warning')
+            await send({'type': 'http.response.start', 'status': 200, 'headers': []})
+            await send({'type': 'http.response.body', 'body': b'ok'})
+
+        async def receive():
+            return {'type': 'http.request', 'body': b''}
+
+        async def get(path):
+            sent = []
+
+            async def send(message):
+                sent.append(message)
+
+            asgi_scope = {'type': 'http', 'method': 'GET', 'scheme': 'http', 'path': path, 'query_string': b'',
+                          'server': ('shop.test', 80), 'client': ('203.0.113.9', 5000),
+                          'headers': [(b'host', b'shop.test'), (b'cookie', b'sessionid=cookie-secret'),
+                                      (b'x-forwarded-for', b'198.51.100.7')]}
+            await CronitorASGIMiddleware(app)(asgi_scope, receive, send)
+            self.assertEqual([message.get('status', message.get('body')) for message in sent], [200, b'ok'])
+
+        async def two_requests():       # one after the other in the same task, so in the same context
+            await get('/orders/123/stock')
+            await get('/health')
+
+        asyncio.run(two_requests())
+        first, second = self.flushed_events()
+        assert_request_message(self, first, '/orders/{id}/stock', 'http://shop.test/orders/123/stock',
+                               {'order': '123'}, ['loaded order 123'])
+        assert_request_message(self, second, '/health', 'http://shop.test/health', {}, [])
+
 
     def test_json_body_that_is_a_list_is_scrubbed(self):
         import asyncio
