@@ -105,7 +105,8 @@ class LoggingTests(CaptureTestCase):
     def test_error_records_are_events_and_info_records_are_breadcrumbs(self):
         log = logging.getLogger('app.orders')
         with patch.object(logging.Logger, 'callHandlers', logging.Logger.callHandlers), \
-                patch.object(log, 'level', logging.INFO), patch.object(log, 'propagate', False):
+                patch.object(log, 'level', logging.INFO), patch.object(log, 'propagate', False), \
+                cronitor.scope.isolated():        # or the breadcrumbs stay in the process-wide scope for later tests
             integrations._install_logging()
             log.info('starting batch %s', 17)
             log.error('payment failed for %s', 'ord_3')
