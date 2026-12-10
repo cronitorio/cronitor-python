@@ -26,11 +26,11 @@ class _OwnSession(requests.Session):
 
 
 class _HostRetry(Retry):
-    """Retry, except that a request with another ingest host to go to (``hosts.walk``) is not sent to
-    the same host again when it got no response."""
+    """Retry, except that a request with several ingest hosts (``hosts.walk``) is not sent to the same
+    host again when it got no response."""
 
     def increment(self, method=None, url=None, response=None, error=None, _pool=None, _stacktrace=None):
-        if error and hosts.has_next():
+        if error and hosts.one_attempt():
             raise MaxRetryError(_pool, url, error) from error
         return super().increment(method, url, response, error, _pool, _stacktrace)
 

@@ -2,7 +2,7 @@
 
 ``cronitor.ingest_url`` picks the hosts. One of Cronitor's own hosts stands for its region: a ping or an
 error event goes to the first host of that region, and to the next one when it gets no HTTP response.
-Any other URL (a proxy, a test server) is the only host tried.
+Each host is tried once. Any other URL (a proxy, a test server) is the only host tried.
 """
 import threading
 import time
@@ -28,9 +28,9 @@ _answered = (None, 0.0)
 _walking = threading.local()
 
 
-def has_next():
-    """True while this thread sends a request that goes to another host if this one gives no response."""
-    return getattr(_walking, 'has_next', False)
+def one_attempt():
+    """True while this thread sends a request that has several hosts: none of them is sent it twice."""
+    return getattr(_walking, 'several_hosts', False)
 
 
 def _hosts(base, events):
@@ -59,16 +59,17 @@ def walk(base, send, events=False):
     answered, at = _answered
     if answered in hosts and time.monotonic() - at < REMEMBER_SECONDS:
         hosts = (answered,) + tuple(host for host in hosts if host != answered)
-    for host in hosts:
-        _walking.has_next = host != hosts[-1]
-        try:
-            response = send(host)
-        except NO_RESPONSE:
-            if host == hosts[-1]:
-                raise
-            continue
-        finally:
-            _walking.has_next = False
-        if host != hosts[0]:
-            _answered = (None, 0.0) if host == first else (host, time.monotonic())
-        return response
+    _walking.several_hosts = len(hosts) > 1
+    try:
+        for host in hosts:
+            try:
+                response = send(host)
+            except NO_RESPONSE:
+                if host == hosts[-1]:
+                    raise
+                continue
+            if host != hosts[0]:
+                _answered = (None, 0.0) if host == first else (host, time.monotonic())
+            return response
+    finally:
+        _walking.several_hosts = False

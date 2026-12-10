@@ -6,7 +6,6 @@ import requests
 
 import cronitor
 from cronitor import hosts, ingest
-from cronitor.monitor import retry_session
 from cronitor.tests.envelope_parser import FakeResponse
 
 US, LEGACY_US, API_HOST = 'https://ingest.monitor.io', 'https://cronitor.link', 'https://cronitor.io'
@@ -110,17 +109,21 @@ class HostWalkTests(unittest.TestCase):
         self.down = {US}
         self.assertEqual(self.event(), [US, LEGACY_US])
 
-    def test_only_the_last_host_is_tried_again_after_no_response(self):
+    def test_every_host_is_tried_once_when_none_gives_a_response(self):
         resolved = []
 
         def resolve(host, port, *args, **kwargs):
             resolved.append(host)
             return [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, '', ('127.0.0.1', 9))]
 
-        with patch.object(cronitor.Monitor, '_req', retry_session(retries=2, backoff_factor=0)), \
-                patch.dict('os.environ', {'NO_PROXY': '*', 'no_proxy': '*'}), \
+        with patch.dict('os.environ', {'NO_PROXY': '*', 'no_proxy': '*'}), \
                 patch('socket.getaddrinfo', resolve), \
                 patch.object(socket.socket, 'connect', side_effect=ConnectionRefusedError('refused')):
             with self.assertRaises(requests.exceptions.ConnectionError):
                 cronitor.Monitor('nightly-import').ping(state='run')
-        self.assertEqual(resolved, ['ingest.monitor.io', 'cronitor.link'] + ['cronitor.io'] * 3)
+            transport = ingest.Transport()
+            transport.submit_event({'event_id': 'a' * 32, 'level': 'error'})
+            with self.assertLogs('cronitor.ingest', 'WARNING'):
+                self.assertTrue(transport.flush(5.0))
+        self.assertEqual(resolved, ['ingest.monitor.io', 'cronitor.link', 'cronitor.io',
+                                    'ingest.monitor.io', 'cronitor.link'])
