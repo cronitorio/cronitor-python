@@ -849,6 +849,47 @@ class FastAPITests(CaptureTestCase):
         self.assertNotIn('user', event)
         self.assertEqual(event['exception']['values'][-1]['stacktrace']['frames'][0]['module'], 'starlette.applications')
 
+    def test_message_captured_in_an_endpoint_has_the_request_and_only_its_own_tag_and_breadcrumb(self):
+        import asyncio
+        import fastapi
+        import httpx
+        from starlette.applications import Starlette
+        from cronitor import starlette as starlette_integration
+
+        app = fastapi.FastAPI()
+
+        @app.get('/orders/{order_id}/stock')
+        async def stock(order_id: int):
+            low_stock(order_id)
+
+        @app.get('/threadpool/orders/{order_id}/stock')
+        def stock_in_a_worker_thread(order_id: int):      # FastAPI runs a function that is not async in its threadpool
+            low_stock(order_id)
+
+        @app.get('/stock')
+        async def all_stock():
+            low_stock()
+
+        async def three_requests():
+            # In one task of a loop on the main thread, as under uvicorn. TestClient runs each request in a
+            # thread of its own, and a thread has its own scope even when the integration isolates nothing.
+            transport = httpx.ASGITransport(app=app, client=('203.0.113.9', 5000))
+            async with httpx.AsyncClient(transport=transport, base_url='http://testserver') as client:
+                for path in ('/orders/123/stock', '/threadpool/orders/456/stock', '/stock'):
+                    response = await client.get(path, headers={'Cookie': 'sessionid=cookie-secret',
+                                                               'X-Forwarded-For': '198.51.100.7'})
+                    self.assertEqual(response.status_code, 200)
+
+        with patch.object(Starlette, '__call__', Starlette.__call__):
+            starlette_integration.install()
+            asyncio.run(three_requests())
+        first, in_thread, last = self.flushed_events()
+        assert_request_message(self, first, '/orders/{order_id}/stock', 'http://testserver/orders/123/stock',
+                               {'order': '123'}, ['loaded order 123'])
+        assert_request_message(self, in_thread, '/threadpool/orders/{order_id}/stock',
+                               'http://testserver/threadpool/orders/456/stock', {'order': '456'}, ['loaded order 456'])
+        assert_request_message(self, last, '/stock', 'http://testserver/stock', {}, [])
+
 
 def _leaves(value, path=''):
     """Every (path, scalar) in a JSON-like value."""
