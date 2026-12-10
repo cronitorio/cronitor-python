@@ -2,10 +2,11 @@ import os
 import unittest
 from unittest.mock import patch, ANY, call
 from unittest.mock import MagicMock
-import cronitor
-import pytest
+from urllib.parse import parse_qs, urlsplit
 
-# a reserved monitorkey for running integration tests against cronitor.link
+import cronitor
+from cronitor.tests.local_server import LocalServer
+
 FAKE_KEY = 'd3x0c1'
 FAKE_API_KEY = 'ping-api-key'
 
@@ -15,14 +16,20 @@ class MonitorPingTests(unittest.TestCase):
         cronitor.api_key = FAKE_API_KEY
 
     def test_endpoints(self):
-        monitor = cronitor.Monitor(key=FAKE_KEY)
+        # a real HTTP round trip for every state, against a server on this machine
+        with LocalServer() as server, patch.object(cronitor, 'ingest_url', server.url):
+            monitor = cronitor.Monitor(key=FAKE_KEY)
 
-        self.assertTrue(monitor.ping())
+            self.assertTrue(monitor.ping())
 
-        states = ['run', 'complete', 'fail', 'ok']
-        for state in states:
-            self.assertTrue(monitor.ping(state=state))
+            states = ['run', 'complete', 'fail', 'ok']
+            for state in states:
+                self.assertTrue(monitor.ping(state=state))
 
+        urls = [urlsplit(request.path) for request in server.requests]
+        self.assertEqual([url.path for url in urls], ['/p/%s/%s' % (FAKE_API_KEY, FAKE_KEY)] * 5)
+        self.assertEqual([parse_qs(url.query).get('state') for url in urls], [None] + [[state] for state in states])
+        self.assertEqual({request.method for request in server.requests}, {'GET'})
 
     @patch('cronitor.Monitor._req.get')
     def test_with_all_params(self, ping):
@@ -111,3 +118,66 @@ class PingDecoratorTests(unittest.TestCase):
 
 
 
+
+SECRET_TEXT = ('refund of ada@example.test from 203.0.113.9 failed: token=tok-12345 with Bearer abcdefgh12345678 '
+               'at https://ada:hunter2@pay.test/refund?code=c-1&page=2')
+SCRUBBED_TEXT = ('refund of ada@example.test from 203.0.113.9 failed: token=[Filtered] with [Filtered] '
+                 'at https://[Filtered]@pay.test/refund?code=[Filtered]&page=2')
+
+
+class PingMessageTests(unittest.TestCase):
+    """The message of a ping is often the text of an exception or what a job returned: credentials in it
+    are replaced as in the text of an event. An e-mail or IP address in it is sent as it is."""
+
+    def setUp(self):
+        cronitor.api_key = FAKE_API_KEY
+        self._transport = cronitor.ingest.set_transport(cronitor.ingest.Transport(send=MagicMock()))
+
+    def tearDown(self):
+        cronitor.ingest.set_transport(self._transport)
+
+    def messages(self, server):
+        """The message of each ping the local server got, by state."""
+        queries = [parse_qs(urlsplit(request.path).query) for request in server.requests]
+        return [(query['state'][0], query.get('message', [None])[0]) for query in queries]
+
+    def test_the_exception_text_of_a_failed_job_is_sent_without_credentials(self):
+        @cronitor.job('refunds')
+        def refund():
+            raise ValueError(SECRET_TEXT)
+
+        with LocalServer() as server, patch.object(cronitor, 'ingest_url', server.url):
+            self.assertRaises(ValueError, refund)
+        self.assertEqual(self.messages(server), [('run', None), ('fail', SCRUBBED_TEXT)])
+        for secret in ('tok-12345', 'abcdefgh12345678', 'hunter2', 'c-1'):
+            self.assertEqual([request.path for request in server.requests if secret in request.path], [])
+
+    def test_the_return_value_of_a_job_is_sent_without_credentials(self):
+        @cronitor.job('refunds')
+        def refund():
+            return {'note': SECRET_TEXT, 'rows': 3}
+
+        with LocalServer() as server, patch.object(cronitor, 'ingest_url', server.url):
+            self.assertEqual(refund()['rows'], 3)           # the job itself returns what it returned
+        (_, run), (state, message) = self.messages(server)
+        self.assertEqual((run, state), (None, 'complete'))
+        self.assertEqual(message, "{'note': '%s', 'rows': 3}" % SCRUBBED_TEXT)
+        for secret in ('tok-12345', 'abcdefgh12345678', 'hunter2', 'c-1'):
+            self.assertNotIn(secret, message)
+
+    def test_a_message_the_application_passes_itself_takes_the_same_path(self):
+        with LocalServer() as server, patch.object(cronitor, 'ingest_url', server.url):
+            monitor = cronitor.Monitor(FAKE_KEY)
+            monitor.ping(state='fail', message=SECRET_TEXT)
+            monitor.ping(state='fail', message=ValueError(SECRET_TEXT))     # sent as its text
+            monitor.ping(state='ok', message='imported 3 rows for ada@example.test')
+            monitor.ping(state='ok', message=17)
+            monitor.ping(state='ok')
+        self.assertEqual(self.messages(server), [
+            ('fail', SCRUBBED_TEXT), ('fail', SCRUBBED_TEXT), ('ok', 'imported 3 rows for ada@example.test'),
+            ('ok', '17'), ('ok', None)])
+
+    def test_a_message_that_is_not_text_is_left_as_it_is(self):
+        monitor = cronitor.Monitor(FAKE_KEY)
+        for message in (None, 17, 2.5, True, b'token=tok-12345', ['a', 'b']):
+            self.assertIs(monitor._clean_params({'message': message})['message'], message)

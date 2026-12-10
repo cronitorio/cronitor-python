@@ -1,0 +1,10 @@
+# The frameworks the integrations are tested against in the default CI job. All of them are optional for
+# users of the SDK; `pip install cronitor` installs none of them.
+#   pip install -r requirements.txt -r requirements-dev.txt -r requirements-frameworks.txt
+# The framework-versions job in .github/workflows/test.yml overrides these with older supported lines.
+django>=4.2
+flask>=2.3
+fastapi>=0.100
+starlette>=0.27
+httpx>=0.24
+celery>=5.3

@@ -12,6 +12,7 @@ from unittest.mock import patch
 import cronitor
 from cronitor import ingest
 from cronitor.tests.envelope_parser import FakeResponse, RecordingSend, parse_envelope
+from cronitor.tests.local_server import LocalServer
 
 FAKE_INGEST_KEY = 'ingest_key_1234'
 ENVELOPE_DSN = 'https://%s@cronitor.link/1' % FAKE_INGEST_KEY
@@ -26,14 +27,14 @@ def _event(event_id='a' * 32, **fields):
     return event
 
 
-def _exception_event(exceptions=10, frames=100, line='x' * 1000, extra=None):
+def _exception_event(exceptions=10, frames=100, line='x' * 1000, extra=None, **fields):
     """An event with a chain of exceptions, each with frames carrying source context."""
     def frame(n):
         return {'filename': 'app.py', 'function': 'f%d' % n, 'lineno': n, 'context_line': line,
                 'pre_context': ['p' * 100] * 5, 'post_context': ['q' * 100] * 5}
     values = [{'type': 'ValueError', 'value': 'v%d' % i, 'stacktrace': {'frames': [frame(n) for n in range(frames)]}}
               for i in range(exceptions)]
-    return _event(exception={'values': values}, extra=dict(extra or {}))
+    return _event(exception={'values': values}, extra=dict(extra or {}), **fields)
 
 
 class CredentialsTests(unittest.TestCase):
@@ -103,7 +104,11 @@ class EnvelopeSerializationTests(unittest.TestCase):
 
 
 class EventSizeTests(unittest.TestCase):
-    """The server drops event items over 1 MB, so oversized events are trimmed to 900 KB."""
+    """The server strips or drops what does not fit its 240 KiB queue message, so every Cronitor SDK
+    trims its events to 200 KB of event JSON."""
+
+    def test_the_limit_is_200_kb_of_event_json(self):
+        self.assertEqual(ingest.MAX_EVENT_BYTES, 200 * 1000)
 
     def setUp(self):
         self._saved_ingest_key = cronitor.ingest_key
@@ -126,7 +131,7 @@ class EventSizeTests(unittest.TestCase):
         self.assertEqual(self.sent_event(event), event)
 
     def test_source_context_is_dropped_first(self):
-        event = _exception_event(line='x' * 200, extra={'rows': 3})
+        event = _exception_event(line='x' * 50, extra={'rows': 3})
         self.assertGreater(len(ingest.json_bytes(event)), ingest.MAX_EVENT_BYTES)
         sent = self.sent_event(event)
         for value in sent['exception']['values']:
@@ -135,16 +140,40 @@ class EventSizeTests(unittest.TestCase):
             for frame in frames:
                 self.assertNotIn('pre_context', frame)
                 self.assertNotIn('post_context', frame)
-                self.assertEqual(frame['context_line'], 'x' * 200)
-        self.assertEqual(sent['extra'], {'rows': 3, '_trimmed': 'source context dropped: event over 900 KB'})
+                self.assertEqual(frame['context_line'], 'x' * 50)
+        self.assertEqual(sent['extra'], {'rows': 3, '_trimmed': 'source context dropped: event over 200 KB'})
 
     def test_huge_extra_is_dropped(self):
         sent = self.sent_event(_event(message={'formatted': 'hi'}, extra={'blob': 'x' * 2000000, 'rows': 3}))
-        self.assertEqual(sent['extra'], {'_trimmed': 'extra dropped: event over 900 KB'})
+        self.assertEqual(sent['extra'], {'_trimmed': 'extra dropped: event over 200 KB'})
         self.assertEqual(sent['message'], {'formatted': 'hi'})
 
+    def test_breadcrumbs_are_dropped_after_extra_and_before_any_frame(self):
+        crumbs = {'values': [{'type': 'default', 'category': 'report', 'message': 'loaded report',
+                              'data': {'rows': ['x' * 1000] * 300}}]}
+        event = _exception_event(exceptions=1, frames=30, line='x' * 50, extra={'rows': 3}, breadcrumbs=crumbs,
+                                 request={'url': 'http://shop.test/', 'data': {'note': 'n' * 100}})
+        sent = self.sent_event(event)
+        self.assertNotIn('breadcrumbs', sent)
+        self.assertEqual(len(sent['exception']['values'][0]['stacktrace']['frames']), 30)
+        self.assertEqual(sent['request'], event['request'])
+        self.assertEqual(sent['extra'], {'_trimmed': 'source context dropped; extra dropped; breadcrumbs dropped: '
+                                                     'event over 200 KB'})
+        self.assertEqual(event['breadcrumbs'], crumbs)
+
+    def test_request_body_is_dropped_after_breadcrumbs_and_before_any_frame(self):
+        event = _exception_event(exceptions=1, frames=30, line='x' * 50,
+                                 breadcrumbs={'values': [{'type': 'default', 'message': 'kept?'}]},
+                                 request={'url': 'http://shop.test/', 'method': 'POST', 'data': {'essay': 'e' * 300000}})
+        sent = self.sent_event(event)
+        self.assertEqual(sent['request'], {'url': 'http://shop.test/', 'method': 'POST'})
+        self.assertEqual(len(sent['exception']['values'][0]['stacktrace']['frames']), 30)
+        self.assertEqual(sent['extra'], {'_trimmed': 'source context dropped; breadcrumbs dropped; request body dropped: '
+                                                     'event over 200 KB'})
+        self.assertIn('data', event['request'])
+
     def test_frames_are_cut_to_the_last_twenty_per_exception(self):
-        event = _exception_event(extra={'rows': 3})
+        event = _exception_event(line='x' * 800, extra={'rows': 3})
         sent = self.sent_event(event)
         values = sent['exception']['values']
         self.assertEqual(len(values), 10)
@@ -152,10 +181,28 @@ class EventSizeTests(unittest.TestCase):
             self.assertEqual([f['function'] for f in value['stacktrace']['frames']],
                              ['f%d' % n for n in range(80, 100)])
         self.assertEqual(sent['extra'], {'_trimmed': 'source context dropped; extra dropped; '
-                                                     'frames cut to the last 20 per exception: event over 900 KB'})
+                                                     'frames cut to the last 20 per exception: event over 200 KB'})
         self.assertEqual(event['extra'], {'rows': 3})
         self.assertEqual(len(event['exception']['values'][0]['stacktrace']['frames']), 100)
         self.assertIn('pre_context', event['exception']['values'][0]['stacktrace']['frames'][0])
+
+
+    def test_frames_are_cut_further_until_the_event_fits(self):
+        # 10 exceptions x 20 frames x 1500 bytes is still over the limit: long paths or long lines do this
+        event = _exception_event(line='x' * 1500)
+        sent = self.sent_event(event)
+        counts = {len(value['stacktrace']['frames']) for value in sent['exception']['values']}
+        self.assertEqual(counts, {10})
+        self.assertEqual(sent['exception']['values'][-1]['stacktrace']['frames'][-1]['function'], 'f99')
+        self.assertEqual(sent['extra'], {'_trimmed': 'source context dropped; '
+                                                     'frames cut to the last 10 per exception: event over 200 KB'})
+
+    def test_trimming_ends_with_one_frame_per_exception(self):
+        with patch('cronitor.ingest.MAX_EVENT_BYTES', 3000):
+            sent = self.sent_event(_exception_event(line='x' * 100))
+        self.assertEqual([len(value['stacktrace']['frames']) for value in sent['exception']['values']], [1] * 10)
+        self.assertEqual(sent['extra'], {'_trimmed': 'source context dropped; '
+                                                     'frames cut to the last 1 per exception: event over 3 KB'})
 
 
 class VersionTests(unittest.TestCase):
@@ -615,6 +662,28 @@ class LocalCollectorTests(unittest.TestCase):
         method, path, _, _ = self.received[3]
         self.assertEqual(method, 'GET')
         self.assertTrue(path.startswith('/p/%s/local-job?' % FAKE_API_KEY), path)
+
+    def test_a_redirect_is_not_followed_and_is_logged_as_a_failed_send_without_the_key(self):
+        transport = ingest.Transport()
+        with LocalServer() as other_host:
+            for status in (301, 302, 303, 307, 308):
+                self.statuses.append((status, {'Location': other_host.url + '/moved-%d?to=elsewhere' % status}))
+            with self.assertLogs('cronitor.ingest', 'WARNING') as logs:
+                for number in range(5):
+                    transport.submit_event(_event('%032d' % number))
+                self.assertTrue(transport.flush(5.0))
+            # the ingest key and the event went to the configured host only
+            self.assertEqual(other_host.requests, [])
+        self.assertEqual([(method, path) for method, path, _, _ in self.received], [('POST', '/e')] * 5)
+        self.assertEqual(len(logs.output), 1)
+        self.assertIn('HTTP 301', logs.output[0])
+        self.assertIn('redirect', logs.output[0])
+        for secret in (FAKE_INGEST_KEY, 'moved-301', 'elsewhere'):
+            self.assertNotIn(secret, logs.output[0])
+        # a later send that succeeds is a success again, and the next failure is logged again
+        transport.submit_event(_event('6' * 32))
+        self.assertTrue(transport.flush(5.0))
+        self.assertFalse(transport._reported_send_failure)
 
     @unittest.skipUnless(hasattr(os, 'fork'), 'needs os.fork')
     def test_event_from_a_multiprocessing_child_is_sent_before_the_child_exits(self):

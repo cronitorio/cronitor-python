@@ -1,16 +1,25 @@
 import builtins
+import collections
+import datetime
+import decimal
+import enum
 import json
+import linecache
 import logging
 import os
+import platform
 import re
 import socket
+import subprocess
+import sys
+import tempfile
 import unittest
 
 import requests
 from unittest.mock import patch
 
 import cronitor
-from cronitor import ingest
+from cronitor import capture, ingest
 from cronitor.tests.envelope_parser import RecordingSend
 
 FAKE_INGEST_KEY = 'capture_ingest_key_1234'
@@ -36,15 +45,16 @@ class CaptureTestCase(unittest.TestCase):
     """Installs a recording transport and known settings for each test."""
 
     def setUp(self):
-        self._saved = {name: getattr(cronitor, name) for name in
-                       ('api_key', 'ingest_key', 'ingest_url', 'environment', 'release',
-                        'capture_exceptions')}
+        # every option is restored, so a test can set any of them
+        self._saved = {name: getattr(cronitor, name) for name in cronitor.INIT_OPTIONS + ('_initialized',)}
         cronitor.api_key = 'rest-api-key'
         cronitor.ingest_key = FAKE_INGEST_KEY
         cronitor.ingest_url = ingest.DEFAULT_INGEST_URL
         cronitor.environment = None
         cronitor.release = None
         cronitor.capture_exceptions = True
+        cronitor.include_local_variables = False
+        cronitor._initialized = False
         self.send = RecordingSend()
         self._previous_transport = ingest.set_transport(ingest.Transport(send=self.send))
 
@@ -61,6 +71,85 @@ class CaptureTestCase(unittest.TestCase):
         events = self.flushed_events()
         self.assertEqual(len(events), 1, events)
         return events[0]
+
+
+class BeforeSendTests(CaptureTestCase):
+
+    def test_before_send_can_change_the_event_and_gets_the_exception_as_a_hint(self):
+        hints = []
+
+        def before_send(event, hint):
+            hints.append(hint)
+            event['extra'].pop('ssn')
+            event['tags']['scrubbed'] = 'yes'
+            return event
+        cronitor.before_send = before_send
+        try:
+            raise ValueError('x')
+        except ValueError as e:
+            event_id = cronitor.capture_exception(e, extra={'ssn': '078-05-1120', 'batch': 1})
+        event = self.only_event()
+        self.assertEqual((event['event_id'], event['extra'], event['tags']), (event_id, {'batch': 1}, {'scrubbed': 'yes'}))
+        self.assertIs(hints[0]['exc_info'][0], ValueError)
+
+    def test_before_send_returning_none_drops_the_event(self):
+        cronitor.before_send = lambda event, hint: None if event['level'] == 'info' else event
+        self.assertIsNone(cronitor.capture_message('noise'))
+        self.assertIsNotNone(cronitor.capture_message('signal', level='warning'))
+        self.assertEqual([event['message']['formatted'] for event in self.flushed_events()], ['signal'])
+
+    def test_before_send_that_raises_drops_the_event(self):
+        def before_send(event, hint):
+            event['extra'].pop('ssn')
+            raise RuntimeError('scrubber bug')        # after a partial scrub, or before any
+        cronitor.before_send = before_send
+        with self.assertLogs('cronitor.capture', 'WARNING') as logs:
+            self.assertIsNone(cronitor.capture_message('lookup failed', extra={'ssn': '078-05-1120'}))
+            try:
+                raise ValueError('x')
+            except ValueError as e:
+                self.assertIsNone(cronitor.capture_exception(e, extra={'ssn': '078-05-1120'}))
+                self.assertFalse(hasattr(e, capture.CAPTURED_ATTRIBUTE))
+        self.assertEqual(self.flushed_events(), [])
+        self.assertEqual(len(logs.records), 2)
+        self.assertIn('before_send failed, the event was dropped', logs.output[0])
+        self.assertNotIn('078-05-1120', ''.join(logs.output))
+
+
+class SampleRateTests(CaptureTestCase):
+
+    def sent(self, count=20):
+        ids = [cronitor.capture_message('hello %d' % i) for i in range(count)]
+        return len([event_id for event_id in ids if event_id])
+
+    def test_rate_decides_the_share_of_events_sent(self):
+        cronitor.init(integrations=False, sample_rate=0)
+        self.assertEqual(self.sent(), 0)
+        cronitor.init(integrations=False, sample_rate=1)
+        self.assertEqual(self.sent(), 20)
+        cronitor.init(integrations=False, sample_rate=0.5)
+        with patch('random.random', side_effect=[0.49, 0.5, 0.99, 0.0]):
+            self.assertEqual([bool(cronitor.capture_message('m')) for _ in range(4)], [True, False, False, True])
+        self.assertEqual(len(self.flushed_events()), 22)
+
+    def test_a_string_rate_from_the_environment_is_read_as_a_number(self):
+        cronitor.init(integrations=False, sample_rate='0.5')
+        self.assertEqual(cronitor.sample_rate, 0.5)
+        with patch('random.random', side_effect=[0.49, 0.5]):
+            self.assertEqual([bool(cronitor.capture_message('m')) for _ in range(2)], [True, False])
+        cronitor.sample_rate = '1.0'                      # assigned directly, without init()
+        self.assertEqual(self.sent(), 20)
+
+    def test_a_rate_that_is_not_a_number_from_0_to_1_is_rejected_with_a_warning(self):
+        for bad in ('half', 7, -0.1, float('nan'), [0.5]):
+            with self.assertLogs('cronitor', 'WARNING') as logs:
+                cronitor.init(integrations=False, sample_rate=bad)
+            self.assertIn('sample_rate', logs.output[0])
+            self.assertEqual(cronitor.sample_rate, 1.0)
+        cronitor.sample_rate = 'half'                     # assigned directly: warned about once, events still sent
+        with self.assertLogs('cronitor.capture', 'WARNING') as logs:
+            self.assertEqual(self.sent(), 20)
+        self.assertEqual(len(logs.records), 1)
 
 
 class PackageLoggerTests(unittest.TestCase):
@@ -116,7 +205,138 @@ class CaptureExceptionTests(CaptureTestCase):
             self.assertTrue(frame['in_app'])
             self.assertEqual(len(frame['pre_context']), 5)
             self.assertLessEqual(len(frame['post_context']), 5)
-            self.assertNotIn('vars', frame)
+
+    def test_local_variables_are_opt_in_with_sensitive_names_and_card_numbers_filtered(self):
+        cronitor.include_local_variables = True
+
+        def charge():
+            amount = 49
+            api_token = 'sk_live_abc'
+            user_password = 'hunter2'
+            card = '4242 4242 4242 4242'
+            raise ValueError('declined')
+        try:
+            charge()
+        except ValueError as e:
+            cronitor.capture_exception(e)
+        frame_vars = self.only_event()['exception']['values'][0]['stacktrace']['frames'][-1]['vars']
+        self.assertEqual(frame_vars, {'amount': '49', 'api_token': '[Filtered]', 'user_password': '[Filtered]',
+                                      'card': '[Filtered]'})
+
+    def test_request_shaped_locals_are_never_serialized_and_nested_keys_are_scrubbed(self):
+        cronitor.include_local_variables = True
+
+        def handle():
+            environ = {'wsgi.version': (1, 0), 'REQUEST_METHOD': 'GET', 'HTTP_AUTHORIZATION': 'Bearer environ-token',
+                       'REMOTE_ADDR': '203.0.113.9'}
+            scope = {'type': 'http', 'asgi': {'version': '3.0'}, 'client': ('203.0.113.9', 5000),
+                     'headers': [(b'authorization', b'Bearer scope-token')]}
+            headers = [(b'host', b'shop.test'), (b'authorization', b'Bearer pair-token'),
+                       (b'x-forwarded-for', b'198.51.100.7'), ('X-Api-Key', 'pair-key')]
+            meta = {'HTTP_COOKIE': 'sessionid=meta-cookie', 'HTTP_X_API_KEY': 'meta-key', 'REMOTE_ADDR': '198.51.100.7',
+                    'PATH_INFO': '/orders'}
+            payload = {'username': 'ada', 'login': {'password': 'nested-pw', 'otp': 123456},
+                       'lines': [{'number': '4242424242424242'}]}
+            raw_body = b'{"username": "ada", "password": "raw-pw"}'
+            form = 'username=ada&password=form-pw&next=/home'
+            header_line = 'Authorization: Bearer line-token'
+            amount = 49
+            raise ValueError('declined')
+        try:
+            handle()
+        except ValueError as e:
+            cronitor.capture_exception(e)
+        frame_vars = self.only_event()['exception']['values'][0]['stacktrace']['frames'][-1]['vars']
+        self.assertEqual(frame_vars['environ'], '<WSGI environ>')
+        self.assertEqual(frame_vars['scope'], '<ASGI scope>')
+        self.assertEqual(frame_vars['headers'], "[(b'host', b'shop.test'), (b'authorization', [Filtered]), "
+                                                "(b'x-forwarded-for', [Filtered]), ('X-Api-Key', [Filtered])]")
+        self.assertEqual(frame_vars['meta'], "{'HTTP_COOKIE': [Filtered], 'HTTP_X_API_KEY': [Filtered], "
+                                             "'REMOTE_ADDR': [Filtered], 'PATH_INFO': '/orders'}")
+        self.assertEqual(frame_vars['payload'], "{'username': 'ada', 'login': {'password': [Filtered], 'otp': [Filtered]}, "
+                                                "'lines': [{'number': [Filtered]}]}")
+        self.assertEqual(frame_vars['raw_body'], 'b\'{"username": "ada", "password": "[Filtered]"}\'')
+        self.assertEqual(frame_vars['form'], "'username=ada&password=[Filtered]&next=/home'")
+        self.assertEqual(frame_vars['header_line'], "'Authorization: [Filtered]'")
+        self.assertEqual(frame_vars['amount'], '49')
+        text = json.dumps(frame_vars)
+        for secret in ('token', '-pw', 'meta-', 'pair-key', '203.0.113.9', '198.51.100.7'):
+            self.assertNotIn(secret, text)
+
+    def test_repr_is_only_called_on_plain_data_and_other_objects_are_named_by_type(self):
+        cronitor.include_local_variables = True
+        calls = []
+
+        class LazyRows(object):
+            """Stands in for a QuerySet: looking at it in any way would run a query."""
+
+            def __repr__(self):
+                calls.append('repr')
+                return '<LazyRows [row with secret]>'
+
+            def __str__(self):
+                calls.append('str')
+                return 'rows'
+
+            def __iter__(self):
+                calls.append('iter')
+                return iter(['row with secret'])
+
+            def __len__(self):
+                calls.append('len')
+                return 1
+
+        class Color(enum.Enum):
+            RED = 1
+
+        def work():
+            rows = LazyRows()
+            nested = {'rows': [LazyRows()], 'when': datetime.date(2026, 12, 9)}
+            ordered = collections.OrderedDict(a=1)
+            price = decimal.Decimal('9.99')
+            color = Color.RED
+            error = KeyError('k')
+            function, cls, module = len, LazyRows, json
+            raise ValueError('boom')
+        try:
+            work()
+        except ValueError as e:
+            cronitor.capture_exception(e)
+        frame_vars = self.only_event()['exception']['values'][0]['stacktrace']['frames'][-1]['vars']
+        marker = '<%s.LazyRows>' % __name__
+        self.assertEqual(calls, [])
+        self.assertEqual(frame_vars, {
+            'rows': marker, 'nested': "{'rows': [%s], 'when': datetime.date(2026, 12, 9)}" % marker,
+            'ordered': "{'a': 1}", 'price': "Decimal('9.99')", 'color': '<Color.RED>', 'error': '<KeyError>',
+            'function': '<function len>', 'cls': "<class '%s.LazyRows'>" % __name__, 'module': "<module 'json'>",
+            'LazyRows': "<class '%s.LazyRows'>" % __name__, 'Color': "<class '%s.Color'>" % __name__,
+        })
+
+    def test_client_addresses_in_locals_are_kept_with_send_default_pii(self):
+        cronitor.include_local_variables = True
+
+        def handle():
+            meta = {'REMOTE_ADDR': '198.51.100.7', 'HTTP_AUTHORIZATION': 'Bearer meta-token'}
+            raise ValueError('declined')
+        try:
+            with patch.object(cronitor, 'send_default_pii', True):
+                handle()
+        except ValueError as e:
+            with patch.object(cronitor, 'send_default_pii', True):
+                cronitor.capture_exception(e)
+        frame_vars = self.only_event()['exception']['values'][0]['stacktrace']['frames'][-1]['vars']
+        self.assertEqual(frame_vars['meta'], "{'REMOTE_ADDR': '198.51.100.7', 'HTTP_AUTHORIZATION': [Filtered]}")
+
+    def test_runtime_and_os_contexts_are_only_added_after_init(self):
+        cronitor.capture_message('before init')
+        with patch.object(cronitor, 'release', None):
+            cronitor.init(integrations=False, release='1.2.3')
+            self.assertEqual(cronitor.release, '1.2.3')
+        cronitor.capture_message('after init')
+        before, after = self.flushed_events()
+        self.assertNotIn('contexts', before)
+        self.assertEqual(set(after['contexts']), {'runtime', 'os'})
+        self.assertEqual(after['contexts']['runtime']['name'], platform.python_implementation())
 
     def test_implicit_context_is_chained(self):
         try:
@@ -271,18 +491,20 @@ class CaptureExceptionTests(CaptureTestCase):
         self.assertEqual(self.flushed_events(), [])
 
     def test_huge_extra_is_dropped_to_fit_the_size_limit(self):
+        cronitor.include_local_variables = True
         try:
             raise ValueError('x')
         except ValueError as e:
             event_id = cronitor.capture_exception(e, extra={'blob': 'x' * 2000000})
         self.assertRegex(event_id, HEX32)
         event = self.only_event()
-        self.assertEqual(event['extra'], {'_trimmed': 'source context dropped; extra dropped: event over 900 KB'})
+        self.assertEqual(event['extra'], {'_trimmed': 'local variables dropped; source context dropped; extra dropped: event over 200 KB'})
         frame = event['exception']['values'][0]['stacktrace']['frames'][-1]
         self.assertEqual(frame['context_line'].strip(), "raise ValueError('x')")
         self.assertNotIn('pre_context', frame)
 
     def test_many_chained_frames_are_trimmed_to_fit(self):
+        cronitor.include_local_variables = True
         def recurse(n, i):
             if n == 0:
                 raise ValueError('bottom %d' % i)
@@ -309,12 +531,124 @@ class CaptureExceptionTests(CaptureTestCase):
         self.assertLessEqual(item_header['length'], 60000)
         values = event['exception']['values']
         self.assertEqual(len(values), 10)
+        # how many frames fit in 60000 bytes depends on the length of the path of this file, which
+        # every frame carries; that the event fits must not
+        counts = {len(value['stacktrace']['frames']) for value in values}
+        self.assertEqual(len(counts), 1)
+        self.assertIn(counts.pop(), (20, 10, 5))
         for value in values:
             frames = value['stacktrace']['frames']
-            self.assertEqual(len(frames), 20)
             self.assertEqual(frames[-1]['context_line'].strip(), "raise ValueError('bottom %d' % i)")
         self.assertTrue(event['extra']['_trimmed'].startswith(
-            'source context dropped; extra dropped; frames cut to the last 20 per exception'))
+            'local variables dropped; source context dropped; extra dropped; frames cut to the last '))
+
+
+MAIN_SCRIPT = r'''
+import gzip, json
+import cronitor
+from cronitor import ingest
+
+sent = []
+
+
+class Response(object):
+    status_code = 200
+    headers = {}
+
+
+ingest.set_transport(ingest.Transport(send=lambda url, data, headers, timeout: sent.append(data) or Response()))
+cronitor.ingest_key = 'a' * 32
+try:
+    raise ValueError('from the job')
+except ValueError as e:
+    cronitor.capture_exception(e)
+cronitor.flush(2)
+event = json.loads(gzip.decompress(sent[0]).split(b'\n')[2])
+print(json.dumps(event['exception']['values'][0]['stacktrace']['frames'][-1]))
+'''
+
+
+class SourceContextTests(CaptureTestCase):
+    """Source lines are only read from Python source files, so that a code object cannot name the file to send."""
+
+    CRAFTED = 'first = 1\nsecond = 2\nraise ValueError("crafted")\nfourth = 4\n'
+    NOT_SOURCE = 'SECRET-LINE-1\nSECRET-LINE-2\nSECRET-LINE-3\nSECRET-LINE-4\n'
+
+    def setUp(self):
+        super().setUp()
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.directory = directory.name
+        self.addCleanup(linecache.clearcache)
+
+    def write(self, name, text):
+        path = os.path.join(self.directory, name)
+        with open(path, 'w') as handle:
+            handle.write(text)
+        return path
+
+    def crash_frame(self, filename):
+        """The last frame of the event for code that says it comes from ``filename`` and raises on its line 3."""
+        try:
+            exec(compile(self.CRAFTED, filename, 'exec'), {'__name__': 'crafted', '__file__': filename})
+        except ValueError as e:
+            cronitor.capture_exception(e)
+        event = self.flushed_events()[-1]
+        frame = event['exception']['values'][0]['stacktrace']['frames'][-1]
+        self.assertEqual((frame['abs_path'], frame['lineno']), (filename, 3))
+        return frame, json.dumps(event)
+
+    def assert_no_context(self, frame):
+        self.assertEqual((frame['context_line'], frame['pre_context'], frame['post_context']), (None, [], []))
+
+    def test_a_file_that_is_not_python_source_is_not_read(self):
+        for name in ('settings.cfg', 'secrets.txt', 'id_rsa', 'page.html'):
+            frame, text = self.crash_frame(self.write(name, self.NOT_SOURCE))
+            self.assert_no_context(frame)
+            self.assertNotIn('SECRET-LINE', text)
+
+    def test_a_python_file_is_read(self):
+        frame, _ = self.crash_frame(self.write('job.py', self.CRAFTED))
+        self.assertEqual((frame['pre_context'], frame['context_line'], frame['post_context']),
+                         (['first = 1', 'second = 2'], 'raise ValueError("crafted")', ['fourth = 4']))
+
+    def test_a_python_file_over_the_size_limit_is_not_read(self):
+        path = self.write('generated.py', self.CRAFTED + '# padding\n' * 100)
+        with patch.object(capture, 'MAX_SOURCE_BYTES', os.path.getsize(path) - 1):
+            frame, _ = self.crash_frame(path)
+            self.assert_no_context(frame)
+        with patch.object(capture, 'MAX_SOURCE_BYTES', os.path.getsize(path)):
+            frame, _ = self.crash_frame(path)
+            self.assertEqual(frame['context_line'], 'raise ValueError("crafted")')
+
+    @unittest.skipUnless(hasattr(os, 'mkfifo'), 'needs os.mkfifo')
+    def test_something_that_is_not_a_regular_file_is_not_opened(self):
+        # opening a pipe for reading would block for as long as nothing writes to it
+        pipe = os.path.join(self.directory, 'pipe.py')
+        os.mkfifo(pipe)
+        self.assertFalse(capture._is_source(pipe))
+        self.assertFalse(capture._is_source(self.directory))
+        self.assertTrue(capture._is_source(self.write('real.py', self.CRAFTED)))
+
+    def test_source_that_was_never_a_file_is_still_shown_when_linecache_knows_it(self):
+        # what doctest, IPython and the interactive interpreter do for the code they compile
+        name = '<generated-by-the-test>'
+        linecache.cache[name] = (len(self.CRAFTED), None, self.CRAFTED.splitlines(True), name)
+        frame, _ = self.crash_frame(name)
+        self.assertEqual(frame['context_line'], 'raise ValueError("crafted")')
+        frame, _ = self.crash_frame('<string>')
+        self.assert_no_context(frame)
+
+    def test_the_script_python_was_started_with_is_read_whatever_its_name(self):
+        # a cron job is often a script without an extension: /usr/local/bin/nightly-backup
+        script = self.write('nightly-backup', MAIN_SCRIPT)
+        root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+        env = {name: value for name, value in os.environ.items() if not name.startswith('CRONITOR_')}
+        result = subprocess.run([sys.executable, script], env=dict(env, PYTHONPATH=root), capture_output=True,
+                                text=True, timeout=60)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        frame = json.loads(result.stdout)
+        self.assertEqual((frame['abs_path'], frame['context_line']), (script, "    raise ValueError('from the job')"))
 
 
 class CaptureMessageTests(CaptureTestCase):

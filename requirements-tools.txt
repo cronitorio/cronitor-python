@@ -1,0 +1,5 @@
+# Lint and packaging tools for the lint and package CI jobs (Python 3.13):
+#   pip install -r requirements-tools.txt
+ruff==0.17.6
+build==1.6.1
+twine==7.0.0

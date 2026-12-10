@@ -2,7 +2,7 @@ import typing
 import datetime
 import humanize
 import logging
-from cronitor import State, Monitor, capture
+from cronitor import State, Monitor, capture, scope
 import cronitor
 import functools
 import shutil
@@ -36,12 +36,14 @@ unbind_after_task = None
 
 # where a task's request keeps the token of its capture binding
 BINDING_ATTRIBUTE = 'cronitor_capture_binding'
+# where a task's request keeps the token of its own scope
+SCOPE_ATTRIBUTE = 'cronitor_scope'
 
 
 def get_headers_from_task(task):  # type: (celery.Task) -> Dict
     headers = task.request.headers or {}
     request = task.request or {}
-    headers.update(request.get("properties", {}).get("application_headers", {}))
+    headers.update((request.get("properties") or {}).get("application_headers") or {})
     return headers
 
 
@@ -149,6 +151,10 @@ def initialize(app, celerybeat_only=False, api_key=None):  # type: (celery.Celer
 
     @task_prerun.connect
     def ping_monitor_before_task(sender, **kwargs):  # type: (celery.Task, Dict) -> None
+        task_scope = scope.fresh()
+        task_name = sender.name
+        task_scope.processors.append(lambda event: event.update(transaction=task_name))
+        setattr(sender.request, SCOPE_ATTRIBUTE, scope.enter(task_scope))
         headers = get_headers_from_task(sender)
         if 'x-cronitor-celerybeat-name' in headers:
             monitor = Monitor(headers['x-cronitor-celerybeat-name'])
@@ -166,6 +172,10 @@ def initialize(app, celerybeat_only=False, api_key=None):  # type: (celery.Celer
         if token is not None:
             setattr(sender.request, BINDING_ATTRIBUTE, None)
             capture.unbind_job(token)
+        scope_token = getattr(sender.request, SCOPE_ATTRIBUTE, None)
+        if scope_token is not None:
+            setattr(sender.request, SCOPE_ATTRIBUTE, None)
+            scope.leave(scope_token)
 
     @task_success.connect
     def ping_monitor_on_success(sender, **kwargs):  # type: (celery.Task, Dict) -> None

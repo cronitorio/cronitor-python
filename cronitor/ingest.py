@@ -6,6 +6,8 @@ Sending happens on one daemon thread with a bounded queue, so callers are never
 blocked by the network and never see a transport error.
 """
 import atexit
+import contextlib
+import functools
 import gzip
 import json
 import logging
@@ -32,13 +34,42 @@ DEFAULT_INGEST_TIMEOUT = 5
 SEND_RETRIES = 1
 MAX_RETRY_AFTER = 60.0
 ATEXIT_FLUSH_TIMEOUT = 2.0
-# the server drops event items over 1 MB; oversized events are trimmed to this
-MAX_EVENT_BYTES = 900 * 1024
-TRIMMED_FRAMES = 20
+# The server strips or drops, without an error, whatever does not fit its 240 KiB queue message.
+# Every Cronitor SDK therefore trims its events to 200 KB of event JSON.
+MAX_EVENT_BYTES = 200 * 1000
+# frames kept per exception, tried in turn until the event fits
+TRIMMED_FRAMES = (20, 10, 5, 2, 1)
 
 EVENT_CONTENT_TYPE = 'application/json'
+FILTERED = '[Filtered]'
+# shorter values are not treated as keys: replacing them would only garble events
+MIN_KEY_LENGTH = 8
+# how many API keys given to Monitor objects are remembered, the newest ones
+MAX_KNOWN_KEYS = 100
+# those keys, oldest first (a dict for its order; the values mean nothing)
+_known_keys = {}
 
 _start_lock = threading.Lock()
+_own = threading.local()
+
+
+@contextlib.contextmanager
+def own_request():
+    """Marks this thread as busy with a request of the SDK itself (a ping, an API call, an envelope).
+
+    The integrations record nothing meanwhile: the URL of such a request holds the API key, and
+    HTTP libraries log it (urllib3 logs every retry with the path).
+    """
+    depth = getattr(_own, 'depth', 0)
+    _own.depth = depth + 1
+    try:
+        yield
+    finally:
+        _own.depth = depth
+
+
+def in_own_request():
+    return getattr(_own, 'depth', 0) > 0
 
 
 def _reset_after_fork():
@@ -176,23 +207,35 @@ def serialize_envelope(headers, items):
 def event_bytes(event):
     """The event as JSON bytes, trimmed to at most MAX_EVENT_BYTES when possible.
 
-    An oversized event loses, until it fits: every frame's source context, then
-    ``extra``, then all but the last 20 frames of each exception.
+    ``cronitor.api_key``, ``cronitor.ingest_key`` and the API keys that Monitor objects were given are
+    replaced wherever they appear in it.
+
+    An oversized event loses, until it fits: every frame's local variables, then its source context, then
+    ``extra``, then the breadcrumbs, then the request body, then all but the last 20 frames of each
+    exception, then all but the last 10, 5, 2 and 1.
     ``extra['_trimmed']`` says what was dropped. The caller's dict is not changed.
     """
     payload = json_bytes(event)
+    try:
+        keys = [key for key in _configured_keys() if key.encode('utf-8') in payload]
+        if keys:
+            event = _without_keys(json.loads(payload.decode('utf-8')), keys)
+            payload = json_bytes(event)
+    except Exception as e:
+        logger.warning('Cronitor could not check an event for its own keys: %s', e)
     if len(payload) <= MAX_EVENT_BYTES:
         return payload
     try:
         event = dict(event)
-        dropped = []
-        for note, trim in _EVENT_TRIMS:
+        dropped = {}
+        for step, note, trim in _EVENT_TRIMS:
             if not trim(event):
                 continue
-            dropped.append(note)
+            # a later step of the same kind replaces the note of the earlier one
+            dropped[step] = note
             extra = event.get('extra')
             extra = dict(extra) if isinstance(extra, dict) else {}
-            extra['_trimmed'] = '%s: event over %d KB' % ('; '.join(dropped), MAX_EVENT_BYTES // 1024)
+            extra['_trimmed'] = '%s: event over %d KB' % ('; '.join(dropped.values()), MAX_EVENT_BYTES // 1000)
             event['extra'] = extra
             payload = json_bytes(event)
             if len(payload) <= MAX_EVENT_BYTES:
@@ -200,6 +243,46 @@ def event_bytes(event):
     except Exception as e:
         logger.warning('Cronitor could not trim an oversized event: %s', e)
     return payload
+
+
+def remember_key(key):
+    """Have ``key`` replaced in events like ``cronitor.api_key``.
+
+    A Monitor can be given an API key of its own. It is in the URL of the monitor's pings, and so in the
+    text of the exception that a failed ping raises, which the application may capture or log.
+    """
+    try:
+        if isinstance(key, str) and len(key) >= MIN_KEY_LENGTH and key not in _known_keys:
+            _known_keys[key] = True
+            while len(_known_keys) > MAX_KNOWN_KEYS:
+                del _known_keys[next(iter(_known_keys))]
+    except (KeyError, RuntimeError, StopIteration):
+        pass        # another thread changed the dict meanwhile; it is trimmed again with the next key
+
+
+def _configured_keys():
+    """Every key to replace in an event, longest first so that no key is cut by a shorter one inside it."""
+    try:
+        known = list(_known_keys)
+    except RuntimeError:
+        known = []
+    keys = {key for key in [cronitor.api_key, cronitor.ingest_key] + known
+            if isinstance(key, str) and len(key) >= MIN_KEY_LENGTH}
+    return sorted(keys, key=len, reverse=True)
+
+
+def _without_keys(value, keys):
+    """``value`` with the API key and the ingest key replaced in every string. The last line of
+    defence: a key can reach a breadcrumb, a message or an exception text inside a logged URL."""
+    if isinstance(value, str):
+        for key in keys:
+            value = value.replace(key, FILTERED)
+        return value
+    if isinstance(value, dict):
+        return {_without_keys(name, keys): _without_keys(item, keys) for name, item in value.items()}
+    if isinstance(value, list):
+        return [_without_keys(item, keys) for item in value]
+    return value
 
 
 def _own_frames(event):
@@ -216,6 +299,16 @@ def _own_frames(event):
     if values:
         event['exception'] = dict(exception, values=values)
     return frame_lists
+
+
+def _drop_vars(event):
+    dropped = False
+    for frames in _own_frames(event):
+        for frame in frames:
+            if 'vars' in frame:
+                del frame['vars']
+                dropped = True
+    return dropped
 
 
 def _drop_source_context(event):
@@ -237,20 +330,36 @@ def _drop_extra(event):
     return True
 
 
-def _keep_last_frames(event):
+def _drop_breadcrumbs(event):
+    return bool(event.pop('breadcrumbs', None))
+
+
+def _drop_request_body(event):
+    request = event.get('request')
+    if not isinstance(request, dict) or 'data' not in request:
+        return False
+    event['request'] = {key: value for key, value in request.items() if key != 'data'}
+    return True
+
+
+def _keep_last_frames(count, event):
     cut = False
     for frames in _own_frames(event):
-        if len(frames) > TRIMMED_FRAMES:
-            del frames[:-TRIMMED_FRAMES]
+        if len(frames) > count:
+            del frames[:-count]
             cut = True
     return cut
 
 
+# (step, note for extra['_trimmed'], function that returns True when it removed something)
 _EVENT_TRIMS = (
-    ('source context dropped', _drop_source_context),
-    ('extra dropped', _drop_extra),
-    ('frames cut to the last %d per exception' % TRIMMED_FRAMES, _keep_last_frames),
-)
+    ('vars', 'local variables dropped', _drop_vars),
+    ('context', 'source context dropped', _drop_source_context),
+    ('extra', 'extra dropped', _drop_extra),
+    ('breadcrumbs', 'breadcrumbs dropped', _drop_breadcrumbs),
+    ('request', 'request body dropped', _drop_request_body),
+) + tuple(('frames', 'frames cut to the last %d per exception' % count, functools.partial(_keep_last_frames, count))
+          for count in TRIMMED_FRAMES)
 
 
 def event_envelope(payload, event_id, sent_at=None, dsn=None):
@@ -428,6 +537,10 @@ class Transport(object):
                 logger.error('Cronitor rejected the ingest key (HTTP %s). Check cronitor.ingest_key.', status)
         elif status >= 400:
             self._report_send_failure('Cronitor rejected an envelope with HTTP %s.', status)
+        elif status >= 300:
+            # not followed: the request holds the ingest key and the event, and the target is not ours to trust
+            self._report_send_failure('Cronitor did not send an envelope: %s answered with a redirect (HTTP %s), '
+                                      'which is never followed. Check cronitor.ingest_url.', url, status)
         else:
             self._reported_send_failure = False
 
@@ -441,7 +554,9 @@ class Transport(object):
         if self._session is None:
             from .monitor import retry_session
             self._session = retry_session(retries=SEND_RETRIES)
-        return self._session.post(url, data=data, headers=headers, timeout=timeout)
+        # A redirect is never followed. requests would send the X-Sentry-Auth header, and after a 307 or 308
+        # the event too, to whatever host the answer names.
+        return self._session.post(url, data=data, headers=headers, timeout=timeout, allow_redirects=False)
 
 
 _transport = Transport()

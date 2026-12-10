@@ -14,6 +14,7 @@ from .errors import ErrorApp, ErrorGroup
 from . import capture, ingest
 from .ingest import flush
 from .capture import capture_exception, capture_message
+from .scope import set_user, set_tag, set_extra, set_context, add_breadcrumb
 
 logger = logging.getLogger(__name__)
 logger.setLevel(logging.INFO)
@@ -32,8 +33,23 @@ ingest_url = os.getenv('CRONITOR_INGEST_URL') or ingest.DEFAULT_INGEST_URL
 ingest_timeout = ingest.timeout_seconds(os.getenv('CRONITOR_INGEST_TIMEOUT'))
 release = os.getenv('CRONITOR_RELEASE', None)
 capture_exceptions = True
+send_default_pii = False
+include_local_variables = False
+before_send = None
+ignore_errors = []
+sample_rate = 1.0
+max_breadcrumbs = 100
+log_event_level = logging.ERROR
+log_breadcrumb_level = logging.INFO
+
+INIT_OPTIONS = ('api_key', 'ingest_key', 'ingest_url', 'ingest_timeout', 'environment', 'release',
+                'capture_exceptions', 'send_default_pii', 'include_local_variables', 'before_send',
+                'ignore_errors', 'sample_rate', 'max_breadcrumbs', 'log_event_level', 'log_breadcrumb_level')
 
 celerybeat_only = False
+
+# set by init(). Until then events carry exactly what 4.10.0 sent.
+_initialized = False
 
 # monitor attributes can be synced at process startup
 monitor_attributes = []
@@ -42,6 +58,34 @@ monitor_attributes = []
 this = sys.modules[__name__]
 if this.config:
     this.read_config() # set config vars contained within
+
+def init(integrations=True, django=None, **options):
+    """Set any of INIT_OPTIONS and install automatic capture.
+
+    With ``integrations`` (the default) uncaught exceptions in any thread and ERROR log
+    records are sent, and INFO log records and outbound HTTP requests become breadcrumbs.
+    The Django integration is installed when Django is importable, or when ``django=True``.
+
+    Events sent after ``init()`` also carry the ``runtime`` and ``os`` contexts. Local variables
+    are only sent with ``include_local_variables=True``.
+    """
+    unknown = set(options) - set(INIT_OPTIONS)
+    if unknown:
+        raise TypeError('Unknown cronitor.init() option(s): %s' % ', '.join(sorted(unknown)))
+    if options.get('sample_rate') is not None:
+        rate = capture.as_sample_rate(options['sample_rate'])
+        if rate is None:
+            logger.warning('cronitor.init() ignored sample_rate=%r: it must be a number from 0 to 1.',
+                           options.pop('sample_rate'))
+        else:
+            options['sample_rate'] = rate
+    for name, value in options.items():
+        setattr(this, name, value)
+    this._initialized = True
+    if integrations:
+        from . import integrations as automatic
+        automatic.install(django=django)
+
 
 class MonitorNotFound(Exception):
     pass
