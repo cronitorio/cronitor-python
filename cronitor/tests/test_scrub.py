@@ -160,6 +160,37 @@ class UrlTests(unittest.TestCase):
                          ('http://shop.test/orders/42', 'page=2', {'Host': 'shop.test', 'Accept': '*/*'}))
 
 
+class HeaderTests(unittest.TestCase):
+
+    def test_a_header_whose_value_is_a_url_goes_through_the_url_filter(self):
+        sent = web.headers([
+            ('Referer', 'https://ref.test/page?token=t-1&page=2#access_token=t-2'),
+            ('Origin', 'https://shop.test'),
+            ('X-Original-Url', 'https://cbuser:hunter2@cb.test/cb?code=c-1&state=xyz'),
+            ('X-Forwarded-Uri', '/cb?otp=123456&next=%2Fhome'),
+            ('X-Rewrite-Url', '/plain/path'),
+            ('Link', '<https://ada:hunter2@shop.test/next?token=t-3>; rel="next"'),
+            ('User-Agent', 'Mozilla/5.0 (compatible; bot/2.1; +http://www.bot.test/bot.html)'),
+            ('Accept', '*/*'),
+        ])
+        self.assertEqual(sent, {
+            'Referer': 'https://ref.test/page?token=[Filtered]&page=2',
+            'Origin': 'https://shop.test',
+            'X-Original-Url': 'https://cb.test/cb?code=[Filtered]&state=xyz',
+            'X-Forwarded-Uri': '/cb?otp=[Filtered]&next=%2Fhome',
+            'X-Rewrite-Url': '/plain/path',
+            # a value runs to the next quote, "&", ",", ";", brace or space, so the ">" goes with it
+            'Link': '<https://[Filtered]@shop.test/next?token=[Filtered]; rel="next"',
+            'User-Agent': 'Mozilla/5.0 (compatible; bot/2.1; +http://www.bot.test/bot.html)',
+            'Accept': '*/*',
+        })
+
+    def test_headers_filtered_by_name_stay_filtered(self):
+        sent = web.headers([('Authorization', 'Bearer abcdefgh12345678'), ('X-Auth-Url', 'https://a:b@c.test/'),
+                            ('X-Forwarded-For', '203.0.113.9')])
+        self.assertEqual(set(sent.values()), {'[Filtered]'})
+
+
 class ScrubTextTests(unittest.TestCase):
 
     def test_code_is_replaced_in_a_query_string_and_not_in_a_sentence(self):

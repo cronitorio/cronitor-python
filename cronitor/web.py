@@ -14,7 +14,10 @@ MAX_BODY_DEPTH = 10
 
 
 def headers(pairs):
-    """``pairs`` of (name, value) as a dict, sensitive values replaced."""
+    """``pairs`` of (name, value) as a dict, sensitive values replaced.
+
+    A header is filtered by its name. Any other value that is a URL (``Referer``, ``Origin``,
+    ``X-Original-Url``, ``X-Forwarded-Uri``, whatever the name) is filtered like the request URL."""
     pii = cronitor.send_default_pii
     result = {}
     for name, value in pairs:
@@ -25,8 +28,19 @@ def headers(pairs):
             # a server can fill Host from an absolute-form request target: http://user:password@host/path
             result[name] = value.rpartition('@')[2]
         else:
-            result[name] = value
+            result[name] = _header_value(value)
     return result
+
+
+def _header_value(value):
+    if not isinstance(value, str):
+        return value
+    if _ABSOLUTE_URL.match(value) or value.startswith('/'):
+        return filtered_url(value)
+    if '://' in value:
+        # a URL inside other text, as in a Link header
+        return capture.scrub_text(value)
+    return value
 
 
 def scrubbed(value, depth=0):

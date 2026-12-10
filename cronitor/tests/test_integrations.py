@@ -258,7 +258,7 @@ class DjangoTests(CaptureTestCase):
             Client(raise_request_exception=False).post(
                 '/orders/123/checkout?coupon=FALL&token=t-1', {'amount': '5', 'password': 'pw'},
                 HTTP_AUTHORIZATION='Bearer secret', HTTP_X_FORWARDED_FOR='203.0.113.9',
-                HTTP_COOKIE='sessionid=abc')
+                HTTP_COOKIE='sessionid=abc', HTTP_REFERER='https://ada:pw@ref.test/page?token=t-2&page=2')
         event = self.only_event()
         self.assertEqual(event['exception']['values'][-1]['mechanism'], {'type': 'django', 'handled': False})
         self.assertEqual(event['transaction'], '/orders/{order_id}/checkout')
@@ -268,6 +268,7 @@ class DjangoTests(CaptureTestCase):
         self.assertNotIn('data', request)
         for header in ('Authorization', 'X-Forwarded-For', 'Cookie'):
             self.assertEqual(request['headers'][header], '[Filtered]')
+        self.assertEqual(request['headers']['Referer'], 'https://ref.test/page?token=[Filtered]&page=2')
         self.assertNotIn('cookies', request)
         self.assertNotIn('REMOTE_ADDR', request['env'])
         self.assertNotIn('user', event)
