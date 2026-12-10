@@ -60,8 +60,16 @@ class MonitorPingTests(unittest.TestCase):
             },
             params=params,
             timeout=5,
-            url='https://cronitor.link/p/{}/{}'.format(FAKE_API_KEY, FAKE_KEY))
+            url='https://ingest.monitor.io/p/{}/{}'.format(FAKE_API_KEY, FAKE_KEY))
 
+
+    def test_a_ping_is_sent_with_the_ingest_key_only_when_no_api_key_is_set(self):
+        with patch.object(cronitor, 'ingest_key', ' Ingest-Key-1234 '), patch('cronitor.Monitor._req.get') as ping:
+            cronitor.Monitor(FAKE_KEY).ping()
+            with patch.object(cronitor, 'api_key', None):
+                cronitor.Monitor(FAKE_KEY).ping()
+        self.assertEqual([sent.kwargs['url'] for sent in ping.call_args_list],
+                         ['https://ingest.monitor.io/p/%s/%s' % (key, FAKE_KEY) for key in (FAKE_API_KEY, 'Ingest-Key-1234')])
 
     def test_convert_metrics_hash(self):
         monitor = cronitor.Monitor(FAKE_KEY)

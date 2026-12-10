@@ -3,7 +3,7 @@ import json
 import cronitor
 from .monitor import Struct, retry_session
 
-API_BASE_URL = 'https://cronitor.io'
+API_BASE_URL = 'https://monitor.io'
 # the API returns at most this many rows in a page, whatever pageSize asks for
 MAX_PAGE_SIZE = 200
 

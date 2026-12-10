@@ -50,7 +50,7 @@ class ErrorAppTests(unittest.TestCase):
         self.assertEqual(app.ingest_key, APP_DATA['ingest_key'])
         self.assertEqual(app.data.ingest_url, APP_DATA['ingest_url'])
         args, kwargs = mock_post.call_args
-        self.assertEqual(args[0], 'https://cronitor.io/api/error-apps')
+        self.assertEqual(args[0], 'https://monitor.io/api/error-apps')
         self.assertEqual(kwargs['auth'], (FAKE_API_KEY, ''))
         self.assertEqual(json.loads(kwargs['data']), {'name': 'Billing API'})
 
@@ -74,7 +74,7 @@ class ErrorAppTests(unittest.TestCase):
         app = cronitor.ErrorApp(APP_DATA['key'])
         self.assertEqual(app.data.name, 'Billing API')
         self.assertEqual(app.ingest_key, APP_DATA['ingest_key'])
-        self.assertEqual(mock_get.call_args[0][0], 'https://cronitor.io/api/error-apps/' + APP_DATA['key'])
+        self.assertEqual(mock_get.call_args[0][0], 'https://monitor.io/api/error-apps/' + APP_DATA['key'])
 
         mock_get.return_value = _mock_response(404, text='Not found')
         with self.assertRaises(cronitor.ErrorAppNotFound):
@@ -89,7 +89,7 @@ class ErrorAppTests(unittest.TestCase):
         self.assertIs(result, app)
         self.assertEqual(app.name, 'Payments API')
         args, kwargs = mock_patch.call_args
-        self.assertEqual(args[0], 'https://cronitor.io/api/error-apps/' + APP_DATA['key'])
+        self.assertEqual(args[0], 'https://monitor.io/api/error-apps/' + APP_DATA['key'])
         self.assertEqual(kwargs['auth'], ('override-key', ''))
         self.assertEqual(json.loads(kwargs['data']), {'name': 'Payments API'})
 
@@ -97,7 +97,7 @@ class ErrorAppTests(unittest.TestCase):
     def test_delete(self, mock_delete):
         mock_delete.return_value = _mock_response(204)
         self.assertTrue(cronitor.ErrorApp(APP_DATA['key']).delete())
-        self.assertEqual(mock_delete.call_args[0][0], 'https://cronitor.io/api/error-apps/' + APP_DATA['key'])
+        self.assertEqual(mock_delete.call_args[0][0], 'https://monitor.io/api/error-apps/' + APP_DATA['key'])
 
     @patch('cronitor.ErrorApp._req.post')
     def test_rotate_key_refreshes_ingest_key_and_returns_instance(self, mock_post):
@@ -109,7 +109,7 @@ class ErrorAppTests(unittest.TestCase):
         self.assertIs(result, app)
         self.assertEqual(app.ingest_key, 'ing_new999')
         self.assertEqual(app.data.ingest_key, 'ing_new999')
-        self.assertEqual(mock_post.call_args[0][0], 'https://cronitor.io/api/error-apps/%s/rotate-key' % APP_DATA['key'])
+        self.assertEqual(mock_post.call_args[0][0], 'https://monitor.io/api/error-apps/%s/rotate-key' % APP_DATA['key'])
 
     def test_missing_api_key_raises_authentication_error(self):
         cronitor.api_key = None
@@ -153,7 +153,7 @@ class ErrorGroupTests(unittest.TestCase):
         self.assertEqual(groups[0].key, GROUP_DATA['key'])
         self.assertEqual(groups[0].data.title, GROUP_DATA['title'])
         args, kwargs = mock_get.call_args
-        self.assertEqual(args[0], 'https://cronitor.io/api/errors')
+        self.assertEqual(args[0], 'https://monitor.io/api/errors')
         self.assertEqual(kwargs['params'], {
             'app': 'app_0123456789abcdef',
             'env': 'production',
@@ -170,7 +170,7 @@ class ErrorGroupTests(unittest.TestCase):
         mock_get.return_value = _mock_response(200, GROUP_DATA)
         group = cronitor.ErrorGroup(GROUP_DATA['key'])
         self.assertEqual(group.data.status, 'open')
-        self.assertEqual(mock_get.call_args[0][0], 'https://cronitor.io/api/errors/' + GROUP_DATA['key'])
+        self.assertEqual(mock_get.call_args[0][0], 'https://monitor.io/api/errors/' + GROUP_DATA['key'])
 
         mock_get.return_value = _mock_response(404, text='Not found')
         with self.assertRaises(cronitor.ErrorGroupNotFound):
@@ -185,7 +185,7 @@ class ErrorGroupTests(unittest.TestCase):
         self.assertIs(result, group)
         self.assertEqual(group.data.status, 'resolved')
         args, kwargs = mock_patch.call_args
-        self.assertEqual(args[0], 'https://cronitor.io/api/errors/' + GROUP_DATA['key'])
+        self.assertEqual(args[0], 'https://monitor.io/api/errors/' + GROUP_DATA['key'])
         self.assertEqual(json.loads(kwargs['data']), {'status': 'resolved', 'env': 'production'})
 
     @patch('cronitor.ErrorGroup._req.get')
@@ -196,14 +196,14 @@ class ErrorGroupTests(unittest.TestCase):
         res = group.events(env='production', app='app_1', cursor='cur1', limit=20)
         self.assertEqual(res, events_payload)
         args, kwargs = mock_get.call_args
-        self.assertEqual(args[0], 'https://cronitor.io/api/errors/%s/events' % GROUP_DATA['key'])
+        self.assertEqual(args[0], 'https://monitor.io/api/errors/%s/events' % GROUP_DATA['key'])
         self.assertEqual(kwargs['params'], {'env': 'production', 'app': 'app_1', 'cursor': 'cur1', 'limit': 20})
 
         event_payload = {'event_id': 'e1', 'level': 'error', 'tags': {'cronitor.monitor': 'nightly'}}
         mock_get.return_value = _mock_response(200, event_payload)
         event = group.event('e1')
         self.assertEqual(event, event_payload)
-        self.assertEqual(mock_get.call_args[0][0], 'https://cronitor.io/api/errors/%s/events/e1' % GROUP_DATA['key'])
+        self.assertEqual(mock_get.call_args[0][0], 'https://monitor.io/api/errors/%s/events/e1' % GROUP_DATA['key'])
 
 
 class AutoPaginateTests(unittest.TestCase):
