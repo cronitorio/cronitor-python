@@ -68,7 +68,7 @@ cronitor.celery.initialize(app, api_key="apiKey123", celerybeat_only=True)
 
 #### Manual Integration
 
-The `@cronitor.job` is a lightweight way to monitor any background task regardless of how it is executed. It will send telemetry events before calling your function and after it exits. If your function raises an exception a `fail` event will be sent (and the exception re-raised).
+The `@cronitor.job` is a lightweight way to monitor any background task regardless of how it is executed. It will send telemetry events before calling your function and after it exits. If your function raises an exception a `fail` event will be sent (and the exception re-raised). The text of the exception is the message of that event, and what the function returns is the message of the `complete` event; credentials in either are replaced first (see Privacy).
 
 ```python
 import cronitor
@@ -227,6 +227,8 @@ Credentials inside free text are replaced before an event is sent: in exception 
 Text that comes from your application's log is treated more strictly, because a log line is written for the people who run the application and often names who did what from where. Without `send_default_pii`, e-mail addresses and IPv4 and IPv6 addresses are replaced with `[Filtered]` in breadcrumbs made from log records and in the message, template and parameters of an event made from a log record (`sign-in of [Filtered] from [Filtered]`). The exception attached to `logger.exception(...)` keeps its own message. With `send_default_pii=True` nothing is masked.
 
 An SQL statement in a breadcrumb never carries a value, with or without `send_default_pii`: the parameters of a query are not collected, and the string and numeric literals written into the statement are replaced with `?` (`SELECT * FROM users WHERE email = ? LIMIT ?`). Names, keywords, placeholders and comments stay. The statement is read the way the database of the connection reads it (in MySQL a string can stand in double quotes, in PostgreSQL between `$$`). Where the text can be read in two ways, such as a quote after a backslash, or a literal does not end, for example because the statement was cut at 1000 characters, the rest of the statement is replaced as well. This applies to the breadcrumbs of the Django integration and to a breadcrumb you add with `type='query'` (name the database in `data={'db.system': 'mysql'}` when it is MySQL, PostgreSQL or Oracle).
+
+The `message` of a ping is treated like the text of an event. `@cronitor.job` sends the text of the exception with the `fail` ping when your function raises, and what your function returned with the `complete` ping (pass `include_output=False` to send no return value). The Celery integration sends the text of the exception of a failed or retried task. In these messages, and in one you pass yourself to `monitor.ping(message=...)`, credentials in the three shapes above are replaced (`token=[Filtered]`). Everything else, e-mail and IP addresses included, is sent as written.
 
 A name looks sensitive when it holds one of these words anywhere: password, passwd, pwd, secret, token, api_key, apikey, auth, credential, session, csrf, xsrf, cookie, private_key, access_key, jwt, bearer, signature, dsn, card, cvv, cvc, iban, ssn. `otp` and `pin` count as a whole part of a name (`otp`, `otp_code`, `user-pin`, `userPin`, but not `shipping`), and `code`, the one-time code of an OAuth or sign-in redirect, only as the whole name (`?code=...`, but not `status_code`). The names are compared without regard to case.
 

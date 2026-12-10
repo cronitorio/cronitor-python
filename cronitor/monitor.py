@@ -223,7 +223,7 @@ class Monitor(object):
 
         return {
             'state': params.get('state', None),
-            'message': params.get('message', None),
+            'message': _ping_message(params.get('message', None)),
             'series': params.get('series', None),
             'host': params.get('host', os.getenv('COMPUTERNAME', None)),
             'metric': metrics,
@@ -319,6 +319,22 @@ class Monitor(object):
     def _monitor_api_url(cls, key=None):
         if not key: return "https://cronitor.io/api/monitors"
         return "https://cronitor.io/api/monitors/{}".format(key)
+
+def _ping_message(message):
+    """The message of a ping as it is sent: its text with credentials replaced, as in the text of an event.
+
+    It is often the text of an exception or what a job returned (``@cronitor.job``, the Celery
+    integration); one that the application passes to ``ping()`` takes the same path. An exception is
+    sent as its text, which is what the request would make of it. A number, bytes and a list are left
+    as they are, and so are e-mail and IP addresses in the text.
+    """
+    if isinstance(message, BaseException):
+        message = str(message)
+    if not isinstance(message, str):
+        return message
+    from .capture import scrub_text
+    return scrub_text(message)
+
 
 def _prepare_payload(monitors, rollback=False, request_format=JSON):
     ret = {}
