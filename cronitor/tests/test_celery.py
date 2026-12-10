@@ -1,5 +1,9 @@
+import datetime
 import importlib
+import logging
+import os
 import sys
+import tempfile
 import types
 from unittest.mock import MagicMock, patch
 
@@ -11,12 +15,16 @@ class _Signal(object):
     def connect(self, receiver=None, **kwargs):
         return receiver
 
+    def disconnect(self, receiver=None, **kwargs):
+        pass
+
 
 def _celery_stand_ins():
     """The celery modules that cronitor.celery imports, so these tests run without Celery."""
     modules = {name: types.ModuleType(name) for name in
                ('celery', 'celery.beat', 'celery.schedules', 'celery.signals')}
     modules['celery'].beat = modules['celery.beat']
+    modules['celery.beat'].PersistentScheduler = type('PersistentScheduler', (), {})
     for name in ('crontab', 'schedule', 'solar'):
         setattr(modules['celery.schedules'], name, type(name, (), {}))
     for name in ('beat_init', 'task_prerun', 'task_postrun', 'task_failure', 'task_success', 'task_retry'):
@@ -128,3 +136,138 @@ class CeleryPingMessageTests(CaptureTestCase):
         self.celery.ping_monitor_on_retry(sender=self.task, request=self.task.request, reason=self.SECRET_TEXT,
                                           einfo=None)
         self.assertEqual(self.sent(), [('fail', self.SCRUBBED_TEXT)] * 2)
+
+
+class CeleryWithoutApiKeyTests(CaptureTestCase):
+    """Error tracking alone (an ingest key, no API key): no pings, no monitor sync, no error lines."""
+
+    def setUp(self):
+        super().setUp()
+        cronitor.api_key = None
+        modules = patch.dict(sys.modules, _celery_stand_ins())
+        modules.start()
+        self.addCleanup(modules.stop)
+        sys.modules.pop('cronitor.celery', None)
+        self.celery = importlib.import_module('cronitor.celery')
+        self.app = MagicMock()
+        self.celery.initialize(self.app)
+
+        # the session that sends the pings: what it is given is what would go on the network
+        session = patch('cronitor.Monitor._req')
+        self.session = session.start()
+        self.addCleanup(session.stop)
+        put = patch('cronitor.Monitor.put')
+        self.put = put.start()
+        self.addCleanup(put.stop)
+
+        self.task = MagicMock(throws=())
+        self.task.name = 'tasks.import_orders'
+        self.task.request.id = 'task-id-1'
+        self.task.request.headers = {}
+        self.task.request.get.return_value = {}
+
+    def records(self, run):
+        """Every record logged at DEBUG or higher while ``run`` runs, the SDK's own included."""
+        sdk = logging.getLogger('cronitor')
+        level = sdk.level
+        sdk.setLevel(logging.DEBUG)
+        self.addCleanup(sdk.setLevel, level)
+        with self.assertLogs(level=logging.DEBUG) as logs:
+            logging.getLogger('test-start').debug('start')
+            run()
+        return logs.records[1:]
+
+    def assertNothingAtWarningOrHigher(self, records):
+        self.assertEqual([(r.name, r.getMessage()) for r in records if r.levelno >= logging.WARNING], [])
+
+    def _succeed(self):
+        self.celery.ping_monitor_before_task(sender=self.task)
+        self.celery.ping_monitor_on_success(sender=self.task)
+        self.celery.unbind_after_task(sender=self.task)
+
+    def _fail(self):
+        self.celery.ping_monitor_before_task(sender=self.task)
+        try:
+            raise ValueError('task exploded')
+        except ValueError as e:
+            self.celery.ping_monitor_on_failure(sender=self.task, task_id='task-id-1', exception=e, args=(),
+                                                kwargs={}, traceback=e.__traceback__, einfo=None)
+        self.celery.unbind_after_task(sender=self.task)
+
+    def _retry(self):
+        self.celery.ping_monitor_before_task(sender=self.task)
+        self.celery.ping_monitor_on_retry(sender=self.task, request=self.task.request,
+                                          reason=ConnectionError('try again'), einfo=None)
+        self.celery.unbind_after_task(sender=self.task)
+
+    def test_a_successful_task_sends_no_ping_and_logs_no_error(self):
+        self.assertNothingAtWarningOrHigher(self.records(self._succeed))
+        self.session.get.assert_not_called()
+
+    def test_a_failed_task_sends_no_ping_and_logs_no_error(self):
+        self.assertNothingAtWarningOrHigher(self.records(self._fail))
+        self.session.get.assert_not_called()
+
+    def test_a_retried_task_sends_no_ping_and_logs_no_error(self):
+        self.assertNothingAtWarningOrHigher(self.records(self._retry))
+        self.session.get.assert_not_called()
+
+    def test_the_failure_event_is_still_sent_bound_to_the_task(self):
+        self._fail()
+        event = self.only_event()
+        self.assertEqual(event['tags'], {'cronitor.monitor': 'tasks.import_orders', 'cronitor.series': 'task-id-1'})
+        self.assertEqual(event['transaction'], 'tasks.import_orders')
+        self.assertEqual(event['exception']['values'][-1]['mechanism'], {'type': 'celery', 'handled': False})
+
+    def test_one_debug_line_per_process_says_pings_are_off(self):
+        def run():
+            self._succeed()
+            self._fail()
+            self._retry()
+        lines = [r.getMessage() for r in self.records(run) if r.name == 'cronitor.celery']
+        self.assertEqual(len(lines), 1, lines)
+        self.assertIn('no API key', lines[0])
+
+    def test_pings_start_when_the_key_is_set_after_initialize(self):
+        cronitor.api_key = 'rest-api-key'
+        self._succeed()
+        self._fail()
+        self.assertEqual([sent.kwargs['params']['state'] for sent in self.session.get.call_args_list],
+                         ['run', 'complete', 'run', 'fail'])
+
+    def _beat(self, scheduler):
+        entry = MagicMock(options={'headers': {}}, args=(), kwargs={})
+        entry.name = 'run-me-every-minute'
+        entry.task = 'tasks.import_orders'
+        entry.schedule = sys.modules['celery.schedules'].schedule()
+        entry.schedule.run_every = datetime.timedelta(minutes=1)
+        scheduler.schedule = {'run-me-every-minute': entry}
+        sender = MagicMock()
+        sender.scheduler = scheduler
+        return sender, entry
+
+    def test_beat_startup_without_a_key_syncs_nothing_and_leaves_the_schedule_alone(self):
+        sender, entry = self._beat(MagicMock())
+        self.assertNothingAtWarningOrHigher(self.records(lambda: self.celery.celerybeat_startup(sender)))
+        self.put.assert_not_called()
+        self.app.add_periodic_task.assert_not_called()
+        sender.stop.assert_not_called()
+        self.assertEqual(entry.options, {'headers': {}})
+
+    def test_beat_startup_without_a_key_does_not_restart_beat_on_a_new_schedule_file(self):
+        sender, entry = self._beat(sys.modules['celery.beat'].PersistentScheduler())
+        with tempfile.NamedTemporaryFile(delete=False) as schedule_file:
+            schedule_file.write(b'shelve')
+        self.addCleanup(os.unlink, schedule_file.name)
+        sender.schedule_filename = schedule_file.name
+        self.celery.celerybeat_startup(sender)
+        self.put.assert_not_called()
+        sender.stop.assert_not_called()
+        self.app.Beat.assert_not_called()
+
+    def test_beat_startup_with_a_key_creates_the_monitors(self):
+        cronitor.api_key = 'rest-api-key'
+        sender, entry = self._beat(MagicMock())
+        self.celery.celerybeat_startup(sender)
+        self.put.assert_called_once_with([{'type': 'job', 'key': 'run-me-every-minute', 'schedule': 'every 1 minute'}])
+        self.app.add_periodic_task.assert_called_once()
