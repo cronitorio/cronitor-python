@@ -38,6 +38,8 @@ unbind_after_task = None
 BINDING_ATTRIBUTE = 'cronitor_capture_binding'
 # where a task's request keeps the token of its own scope
 SCOPE_ATTRIBUTE = 'cronitor_scope'
+# set once this process has said that pings are off for want of an API key
+_said_no_api_key = False
 
 
 def get_headers_from_task(task):  # type: (celery.Task) -> Dict
@@ -45,6 +47,26 @@ def get_headers_from_task(task):  # type: (celery.Task) -> Dict
     request = task.request or {}
     headers.update((request.get("properties") or {}).get("application_headers") or {})
     return headers
+
+
+def _has_api_key():  # type: () -> bool
+    """Whether pings and monitor sync are on: an API key is set now (it can be set after initialize()).
+
+    Error tracking alone needs only an ingest key, so without an API key this says so once, at DEBUG,
+    instead of an error line for every ping."""
+    global _said_no_api_key
+    if cronitor.api_key:
+        return True
+    if not _said_no_api_key:
+        _said_no_api_key = True
+        logger.debug("[Cronitor] no API key is set: Celery task pings and monitor sync are off "
+                     "(set cronitor.api_key to turn them on)")
+    return False
+
+
+def _ping(monitor, **params):  # type: (Monitor, Dict) -> None
+    if _has_api_key():
+        monitor.ping(**params)
 
 
 def initialize(app, celerybeat_only=False, api_key=None):  # type: (celery.Celery, bool, Optional[str]) -> None
@@ -65,6 +87,10 @@ def initialize(app, celerybeat_only=False, api_key=None):  # type: (celery.Celer
         # To avoid recursion, since restarting celerybeat will result in this
         # signal being called again, we disconnect the signal.
         beat_init.disconnect(celerybeat_startup, dispatch_uid=1)
+
+        # without an API key there is nothing to sync: leave the schedule and beat as they are
+        if not _has_api_key():
+            return
 
         # Must use the cached_property from scheduler so as not to re-open the shelve database
         scheduler = sender.scheduler  # type: celery.beat.Scheduler
@@ -164,7 +190,7 @@ def initialize(app, celerybeat_only=False, api_key=None):  # type: (celery.Celer
             return
 
         setattr(sender.request, BINDING_ATTRIBUTE, capture.bind_job(monitor.key, sender.request.id, monitor.env))
-        monitor.ping(state=State.RUN, series=sender.request.id)
+        _ping(monitor, state=State.RUN, series=sender.request.id)
 
     @task_postrun.connect
     def unbind_after_task(sender, **kwargs):  # type: (celery.Task, Dict) -> None
@@ -187,7 +213,7 @@ def initialize(app, celerybeat_only=False, api_key=None):  # type: (celery.Celer
         else:
             return
 
-        monitor.ping(state=State.COMPLETE, series=sender.request.id)
+        _ping(monitor, state=State.COMPLETE, series=sender.request.id)
 
     @task_failure.connect
     def ping_monitor_on_failure(sender,  # type: celery.Task
@@ -208,7 +234,7 @@ def initialize(app, celerybeat_only=False, api_key=None):  # type: (celery.Celer
             return
 
         try:
-            monitor.ping(state=State.FAIL, series=sender.request.id, message=str(exception))
+            _ping(monitor, state=State.FAIL, series=sender.request.id, message=str(exception))
         finally:
             expected = isinstance(exception, tuple(getattr(sender, 'throws', None) or ()))
             if cronitor.capture_exceptions and not expected:
@@ -230,4 +256,4 @@ def initialize(app, celerybeat_only=False, api_key=None):  # type: (celery.Celer
         else:
             return
 
-        monitor.ping(state=State.FAIL, series=sender.request.id, message=str(reason))
+        _ping(monitor, state=State.FAIL, series=sender.request.id, message=str(reason))
