@@ -1,0 +1,87 @@
+---
+name: Publish
+
+on:
+  push:
+    tags:
+      - 'monitorio-v*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  PIP_DISABLE_PIP_VERSION_CHECK: "1"
+  PYTHONUNBUFFERED: "1"
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  test:
+    name: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: requirements*.txt
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt -r requirements-dev.txt -r requirements-frameworks.txt -r requirements-tools.txt
+      - name: Lint
+        run: >
+          ruff check --output-format=github --target-version py38 --select E9,F63,F7,F82
+          --config 'builtins = ["ExceptionGroup"]' monitorio setup.py
+      - name: Run tests
+        run: pytest -p no:randomly -rs | tee pytest.log
+      - name: Fail if an integration test was skipped
+        run: |
+          if grep -E "^SKIPPED.*(test_integrations|test_celery)" pytest.log; then exit 1; fi
+
+  publish:
+    name: publish to PyPI
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: requirements-tools.txt
+      - name: Build sdist and wheel
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements-tools.txt
+          python -m build
+          twine check --strict dist/*
+      - name: Verify package version
+        run: |
+          python - <<'PY'
+          import glob, os, re
+          version = re.search(r"__version__ = '([^']+)'", open('monitorio/_version.py').read()).group(1)
+          wheels = glob.glob('dist/monitorio_sdk-%s-*.whl' % version)
+          assert wheels, 'no wheel for monitorio/_version.py version %s in %s' % (version, glob.glob('dist/*'))
+          if os.environ.get('GITHUB_REF_TYPE') == 'tag':
+              tag = os.environ.get('GITHUB_REF_NAME', '')
+              expected = 'monitorio-v' + version
+              assert tag == expected, 'tag %r does not match version %r' % (tag, expected)
+          PY
+      - name: Smoke-test wheel installation
+        run: |
+          python -m venv /tmp/wheel-env
+          /tmp/wheel-env/bin/pip install dist/*.whl
+          cd /tmp && /tmp/wheel-env/bin/python -c "import monitorio, monitorio.wsgi, monitorio.asgi; monitorio.init(ingest_key='0' * 32, ingest_url='http://127.0.0.1:9'); print(monitorio.ingest.SDK_VERSION)"
+          /tmp/wheel-env/bin/monitorio --help
+      - name: Publish distribution to PyPI
+        uses: pypa/gh-action-pypi-publish@release/v1

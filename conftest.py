@@ -1,12 +1,12 @@
 """Keeps the default test run off the network.
 
-pytest loads this file before ``cronitor`` is imported, so the socket guard is in place before
+pytest loads this file before ``monitorio`` is imported, so the socket guard is in place before
 the SDK's import-time sync thread, or any test, can open a connection.
 
 - Every test fails if it (or a thread it started) connects to, or resolves, a host that is
   not loopback.
-- Tests marked ``live`` call the real Cronitor API. They are skipped, with the reason shown
-  in the summary, unless ``CRONITOR_TEST_API_KEY`` is set.
+- Tests marked ``live`` call the real Monitor.io API. They are skipped, with the reason shown
+  in the summary, unless ``MONITORIO_TEST_API_KEY`` (or ``CRONITOR_TEST_API_KEY``) is set.
 """
 import ipaddress
 import os
@@ -14,8 +14,9 @@ import socket
 
 import pytest
 
-LIVE_API_KEY_VARIABLE = 'CRONITOR_TEST_API_KEY'
-LIVE_SKIP_REASON = 'live Cronitor API test: set %s to run it' % LIVE_API_KEY_VARIABLE
+LIVE_API_KEY_VARIABLE = 'MONITORIO_TEST_API_KEY'
+LEGACY_LIVE_API_KEY_VARIABLE = 'CRONITOR_TEST_API_KEY'
+LIVE_SKIP_REASON = 'live Monitor.io API test: set %s to run it' % LIVE_API_KEY_VARIABLE
 
 _violations = []
 _reported = 0
@@ -77,13 +78,13 @@ for _name in ('NO_PROXY', 'no_proxy'):
 
 
 def _live_enabled():
-    return bool(os.getenv(LIVE_API_KEY_VARIABLE))
+    return bool(os.getenv(LIVE_API_KEY_VARIABLE) or os.getenv(LEGACY_LIVE_API_KEY_VARIABLE))
 
 
 def pytest_report_header(config):
     live = 'enabled' if _live_enabled() else 'skipped (set %s to run them)' % LIVE_API_KEY_VARIABLE
     return ['network: only loopback connections are allowed outside live tests',
-            'live Cronitor API tests: %s' % live]
+            'live Monitor.io API tests: %s' % live]
 
 
 def pytest_collection_modifyitems(config, items):
