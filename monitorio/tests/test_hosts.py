@@ -120,7 +120,7 @@ class HostWalkTests(unittest.TestCase):
             with self.assertRaises(requests.exceptions.ConnectionError):
                 monitorio.Monitor('nightly-import').ping(state='run')
             transport = ingest.Transport()
-            transport.submit_event({'event_id': 'a' * 32, 'level': 'error'})
             with self.assertLogs('monitorio.ingest', 'WARNING'):
+                transport.submit_event({'event_id': 'a' * 32, 'level': 'error'})
                 self.assertTrue(transport.flush(5.0))
         self.assertEqual(resolved, ['ingest.monitor.io', 'cronitor.link', 'monitor.io'] * 2)

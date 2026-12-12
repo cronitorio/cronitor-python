@@ -634,9 +634,9 @@ class LocalCollectorTests(unittest.TestCase):
         transport = ingest.Transport()
         self.statuses.extend([(200, {}), (429, {'Retry-After': '30', 'X-Sentry-Rate-Limits': '3:error:organization'}),
                               (200, {})])
-        transport.submit_event(_event('1' * 32))
-        transport.submit_event(_event('2' * 32))
         with self.assertLogs('monitorio.ingest', 'WARNING'):
+            transport.submit_event(_event('1' * 32))
+            transport.submit_event(_event('2' * 32))
             self.assertTrue(transport.flush(5.0))
             self.assertAlmostEqual(transport._rate_limited_until - time.monotonic(), 3, delta=1)
             transport.submit_event(_event('3' * 32))
