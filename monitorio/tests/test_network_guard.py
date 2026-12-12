@@ -13,9 +13,9 @@ def test_connecting_to_another_host_is_refused_and_recorded():
     with pytest.raises(conftest.NonLoopbackConnection):
         socket.socket(socket.AF_INET, socket.SOCK_STREAM).connect(('192.0.2.1', 9))
     with pytest.raises(conftest.NonLoopbackConnection):
-        socket.getaddrinfo('cronitor.invalid', 443)
+        socket.getaddrinfo('monitorio.invalid', 443)
     # taking the record here keeps the autouse fixture from failing this test, as it would any other
-    assert conftest._unreported() == ["resolve '192.0.2.1'", "connect to '192.0.2.1'", "resolve 'cronitor.invalid'"]
+    assert conftest._unreported() == ["resolve '192.0.2.1'", "connect to '192.0.2.1'", "resolve 'monitorio.invalid'"]
 
 
 def test_loopback_is_allowed():

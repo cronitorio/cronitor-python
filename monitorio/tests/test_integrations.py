@@ -155,12 +155,12 @@ class HttpBreadcrumbTests(CaptureTestCase):
         from monitorio.tests.local_server import LocalServer
 
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-        with LocalServer() as api, LocalServer() as cronitor_host, \
+        with LocalServer() as api, LocalServer() as monitorio_host, \
                 patch.object(http.client.HTTPConnection, 'putrequest', http.client.HTTPConnection.putrequest), \
                 patch.object(http.client.HTTPConnection, 'getresponse', http.client.HTTPConnection.getresponse), \
                 monitorio.scope.isolated():
             integrations._install_httplib()
-            monitorio.ingest_url = cronitor_host.url
+            monitorio.ingest_url = monitorio_host.url
             opener.open(api.url + '/v1/orders?token=abc', timeout=10).read()
             requests.post(api.url + '/v1/charges', data=b'{}', timeout=10)
             api.status = 503
@@ -168,7 +168,7 @@ class HttpBreadcrumbTests(CaptureTestCase):
                 opener.open(api.url + '/v1/refunds', timeout=10)
             self.assertTrue(monitorio.Monitor('nightly-import').ping(state='run'))
             monitorio.capture_message('after the requests')
-        self.assertEqual(len(cronitor_host.requests), 1)
+        self.assertEqual(len(monitorio_host.requests), 1)
         crumbs = self.only_event()['breadcrumbs']['values']
         self.assertEqual([(crumb['type'], crumb['category'], crumb['data']) for crumb in crumbs], [
             ('http', 'httplib', {'method': 'GET', 'url': api.url + '/v1/orders', 'status_code': 200}),
@@ -245,7 +245,7 @@ class OwnTrafficTests(CaptureTestCase):
 
     def test_api_key_and_ingest_key_are_removed_from_all_event_text(self):
         monitorio.api_key = self.API_KEY
-        ping_url = 'https://cronitor.link/p/%s/nightly-import' % self.API_KEY
+        ping_url = 'https://ingest.monitor.io/p/%s/nightly-import' % self.API_KEY
         with monitorio.scope.isolated():
             monitorio.add_breadcrumb(message='GET %s failed' % ping_url, category='app',
                                     data={'url': ping_url, 'sent_with': monitorio.ingest_key})
@@ -264,9 +264,9 @@ class OwnTrafficTests(CaptureTestCase):
             self.assertNotIn(monitorio.ingest_key, text)
         message, exception = self.send.events()
         self.assertEqual(message['message']['formatted'],
-                         'could not ping https://cronitor.link/p/[Filtered]/nightly-import (ingest key [Filtered])')
+                         'could not ping https://ingest.monitor.io/p/[Filtered]/nightly-import (ingest key [Filtered])')
         self.assertEqual(message['breadcrumbs']['values'][0]['data'],
-                         {'url': 'https://cronitor.link/p/[Filtered]/nightly-import', 'sent_with': '[Filtered]'})
+                         {'url': 'https://ingest.monitor.io/p/[Filtered]/nightly-import', 'sent_with': '[Filtered]'})
         self.assertEqual(exception['exception']['values'][0]['value'],
                          'Max retries exceeded with url: /p/[Filtered]/nightly-import')
 

@@ -104,7 +104,7 @@ class EnvelopeSerializationTests(unittest.TestCase):
 
 
 class EventSizeTests(unittest.TestCase):
-    """The server strips or drops what does not fit its 240 KiB queue message, so every Cronitor SDK
+    """The server strips or drops what does not fit its 240 KiB queue message, so every Monitor.io SDK
     trims its events to 200 KB of event JSON."""
 
     def test_the_limit_is_200_kb_of_event_json(self):
@@ -234,7 +234,7 @@ class UrlTests(unittest.TestCase):
 
     def test_pings_and_envelopes_get_https_and_keep_a_path_prefix(self):
         for setting, base in (('eu.cronitor.link', 'https://eu.cronitor.link'),
-                              (' https://proxy.example.com/cronitor/ ', 'https://proxy.example.com/cronitor')):
+                              (' https://proxy.example.com/monitorio/ ', 'https://proxy.example.com/monitorio')):
             monitorio.ingest_url = setting
             monitor = monitorio.Monitor('my-job', api_key='abc')
             self.assertEqual(monitor._ping_api_url(), base + '/p/abc/my-job')
@@ -367,7 +367,7 @@ class TransportTests(unittest.TestCase):
         self.assertEqual(self.send.calls, [])
 
     def test_dsn_as_ingest_key_sends_nothing_and_is_reported_once(self):
-        monitorio.ingest_key = 'https://%s@cronitor.link/1' % FAKE_INGEST_KEY
+        monitorio.ingest_key = 'https://%s@ingest.monitor.io/1' % FAKE_INGEST_KEY
         with self.assertLogs('monitorio.ingest', 'ERROR') as logs:
             for _ in range(3):
                 self.assertFalse(self.transport.submit_event(_event()))

@@ -338,7 +338,7 @@ class MaskAddressesTests(unittest.TestCase):
 
     def test_what_is_not_an_address_is_not_changed(self):
         for text in ('12:34:56', '2026-12-10 12:34:56,789 INFO', 'Foo::Bar', 'ActiveRecord::Base', 'Dead::Beef',
-                     '1.2.3', 'cronitor 4.10.0', '1.2.3.4.5', 'user@', '@host', 'ada@ example.test', '@property',
+                     '1.2.3', 'monitorio 4.12.0', '1.2.3.4.5', 'user@', '@host', 'ada@ example.test', '@property',
                      'lodash@4.17.21', 'git@github', 'a::b::c', 'f64::MAX', 'std::vector<int>', '::', 'x::1y',
                      'aa:bb:cc:dd:ee:ff', 'ratio 1:2', 'monitorio.capture:42', 'order 1234 of 5678', '',
                      'File "app.py", line 3, in <module>'):

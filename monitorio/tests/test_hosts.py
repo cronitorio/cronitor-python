@@ -77,7 +77,7 @@ class HostWalkTests(unittest.TestCase):
                 self.assertEqual(self.event(), [EU, LEGACY_EU])
 
     def test_a_custom_ingest_url_is_the_only_host(self):
-        for custom in ('https://proxy.example.com/cronitor', LAST_US, 'https://cronitor.io'):
+        for custom in ('https://proxy.example.com/monitorio', LAST_US, 'https://cronitor.io'):
             monitorio.ingest_url = custom
             self.down = {custom}
             self.assertRaises(requests.exceptions.ConnectionError, self.ping)

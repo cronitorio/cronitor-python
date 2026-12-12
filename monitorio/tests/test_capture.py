@@ -154,7 +154,7 @@ class SampleRateTests(CaptureTestCase):
 
 class PackageLoggerTests(unittest.TestCase):
 
-    def test_cronitor_logger_is_stdlib_logger(self):
+    def test_monitorio_logger_is_stdlib_logger(self):
         self.assertIsInstance(monitorio.logger, logging.Logger)
         self.assertIs(monitorio.logger, logging.getLogger('monitorio'))
         self.assertFalse(hasattr(monitorio, 'LogHandler'))

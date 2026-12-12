@@ -577,7 +577,7 @@ Pull requests and features are happily considered! By participating in this proj
 
 Fork, then clone the repo:
 
-    git clone git@github.com:your-username/cronitor-python.git
+    git clone git@github.com:your-username/monitorio-python.git
 
 Set up your machine:
 

@@ -118,11 +118,11 @@ def initialize(app, celerybeat_only=False, api_key=None):  # type: (celery.Celer
 
             item = entry.schedule  # type: celery.schedules.schedule
             if isinstance(item, crontab):
-                cronitor_schedule = ('{0._orig_minute} {0._orig_hour} {0._orig_day_of_week} {0._orig_day_of_month} '
-                                     '{0._orig_month_of_year}').format(item)
+                monitorio_schedule = ('{0._orig_minute} {0._orig_hour} {0._orig_day_of_week} {0._orig_day_of_month} '
+                                      '{0._orig_month_of_year}').format(item)
             elif isinstance(item, schedule):
                 freq = item.run_every  # type: datetime.timedelta
-                cronitor_schedule = 'every ' + humanize.precisedelta(freq)
+                monitorio_schedule = 'every ' + humanize.precisedelta(freq)
             elif isinstance(item, solar):
                 # We don't support solar schedules
                 logger.warning("The monitorio-python celery module does not support "
@@ -137,7 +137,7 @@ def initialize(app, celerybeat_only=False, api_key=None):  # type: (celery.Celer
             monitors.append({
                 'type': 'job',
                 'key': name,
-                'schedule': cronitor_schedule,
+                'schedule': monitorio_schedule,
             })
 
             headers.update({
