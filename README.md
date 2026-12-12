@@ -26,7 +26,7 @@ Requires Python 3.8 or newer.
 #### Celery Auto-Discover
 `cronitor-python` can automatically discover all of your declared Celery tasks, including your Celerybeat scheduled tasks,
 creating monitors for them and sending pings when tasks run, succeed, or fail. Your API keys can be found [here](https://cronitor.io/settings/api).
-Error tracking for tasks alone (`cronitor.init(ingest_key=...)` and `cronitor.celery.initialize(app)`) needs no API key; pings start once `cronitor.api_key` is set, and monitors for celerybeat tasks are created when beat starts with a key.
+With an ingest key alone (`cronitor.init(ingest_key=...)` and `cronitor.celery.initialize(app)`) tasks send their pings and errors; monitors for celerybeat tasks are created when beat starts with an API key.
 
 Requires Celery 4.0 or higher. Celery auto-discover utilizes the Celery [message protocol version 2](https://docs.celeryproject.org/en/stable/internals/protocol.html#version-2).
 
@@ -134,15 +134,15 @@ monitor.ping(
 
 ## Error Tracking
 
-Cronitor captures exceptions and messages natively with no extra dependency and sends them from a background thread, so your application is never slowed down or interrupted by the network: requests time out after `cronitor.ingest_timeout` seconds (default 5), and nothing is ever raised to your code. A send that fails is logged as a warning once; later failures are not logged until a send succeeds. A redirect from the ingest host is never followed, so the ingest key and the event are only ever sent to the host you configured; it counts as a failed send.
+Cronitor captures exceptions and messages natively with no extra dependency and sends them from a background thread, so your application is never slowed down or interrupted by the network: requests time out after `cronitor.ingest_timeout` seconds (default 5), and nothing is ever raised to your code. A send that fails is logged as a warning once; later failures are not logged until a send succeeds. A redirect from the ingest host is never followed, so the ingest key and the event are only ever sent to the host you configured and, for Cronitor's own hosts, its fallback hosts (see [Package Configuration](#package-configuration)); it counts as a failed send.
 
-Configure `cronitor.ingest_key` (or the `CRONITOR_INGEST_KEY` environment variable) using the ingest key from an Error App created in the Cronitor dashboard or via `cronitor.ErrorApp.create(...)`. `cronitor.ingest_url` is optional and defaults to `https://cronitor.link`. It is the host for both telemetry pings and error events, so setting it once moves both. EU accounts set it to `https://eu.cronitor.link`:
+Configure `cronitor.ingest_key` (or the `CRONITOR_INGEST_KEY` environment variable) using the ingest key from an Error App created in the Cronitor dashboard or via `cronitor.ErrorApp.create(...)`. `cronitor.ingest_url` is optional and defaults to `https://ingest.monitor.io`. It is the host for both telemetry pings and error events, so setting it once moves both. EU accounts set it to `https://eu.ingest.monitor.io` (`https://eu.cronitor.link` still works and is treated the same):
 
 ```python
 import cronitor
 
 cronitor.ingest_key = '<ingest_key>'                    # or CRONITOR_INGEST_KEY
-# cronitor.ingest_url = 'https://eu.cronitor.link'     # EU accounts only, or CRONITOR_INGEST_URL
+# cronitor.ingest_url = 'https://eu.ingest.monitor.io' # EU accounts only, or CRONITOR_INGEST_URL
 cronitor.environment = 'production'                    # optional, or CRONITOR_ENVIRONMENT
 cronitor.release = '2.4.1'                             # optional, or CRONITOR_RELEASE
 ```
@@ -518,13 +518,13 @@ monitor.delete() # destroy the monitor
 
 ## Package Configuration
 
-The package needs to be configured with your account's `API key` (for pings and the REST API), which is available on the [account settings](https://cronitor.io/settings) page. You can also optionally specify an `api_version` and an `environment`. If not provided, your account default is used. These can also be supplied using the environment variables `CRONITOR_API_KEY`, `CRONITOR_API_VERSION`, `CRONITOR_ENVIRONMENT`.
+The package needs to be configured with your account's `API key` (for pings, monitor sync and the REST API), which is available on the [account settings](https://cronitor.io/settings) page, or with an Error App's `ingest key` (for errors and pings). You can also optionally specify an `api_version` and an `environment`. If not provided, your account default is used. These can also be supplied using the environment variables `CRONITOR_API_KEY`, `CRONITOR_API_VERSION`, `CRONITOR_ENVIRONMENT`.
 
 Additional settings:
 
-- `cronitor.ingest_key` (`CRONITOR_INGEST_KEY`): Error App ingest key used to capture exceptions and messages.
+- `cronitor.ingest_key` (`CRONITOR_INGEST_KEY`): Error App ingest key used to capture exceptions and messages, and to send pings when no API key is set.
 - `cronitor.release` (`CRONITOR_RELEASE`): Release string attached to captured events.
-- `cronitor.ingest_url` (`CRONITOR_INGEST_URL`): The one host that both telemetry pings and error events are sent to (default `https://cronitor.link`). EU accounts set it to `https://eu.cronitor.link`. A value without a scheme gets `https://`, and a path in the URL is kept. Pings go to `/p/<api_key>/<monitor>` and error envelopes to `/e` under this URL. The REST API (`https://cronitor.io/api`) is not affected.
+- `cronitor.ingest_url` (`CRONITOR_INGEST_URL`): The host that both telemetry pings and error events are sent to (default `https://ingest.monitor.io`). EU accounts set it to `https://eu.ingest.monitor.io`; `https://eu.cronitor.link` still works and is treated the same. A value without a scheme gets `https://`, and a path in the URL is kept. Pings go to `/p/<key>/<monitor>` and error envelopes to `/e` under this URL. The REST API (`https://monitor.io/api`) is not affected.
 - `cronitor.ingest_timeout` (`CRONITOR_INGEST_TIMEOUT`): Seconds allowed for each request to the ingest host, that is every telemetry ping and every error envelope (default `5`). A value that is not a positive number is ignored and 5 seconds is used.
 - `cronitor.timeout` (`CRONITOR_TIMEOUT`): Seconds allowed for calls to the Cronitor REST API (default `10`). It does not apply to pings or error envelopes.
 - `cronitor.capture_exceptions`: Module default for `@cronitor.job` auto-capture (default `True`).
@@ -539,6 +539,10 @@ cronitor.environment = 'cluster_1_prod'
 cronitor.ingest_key = '<ingest_key>'
 cronitor.release = '2.4.1'
 ```
+
+An ingest key alone sends both errors and job pings: a ping is sent with the API key when one is set, and with the ingest key otherwise. Monitor sync (the `attributes` of `@cronitor.job`, celerybeat monitors, YAML config) and the REST API need an API key.
+
+A ping or an error event that gets no HTTP response (a DNS, connection or TLS failure, or a timeout) is sent to the next of Cronitor's hosts at once, and to each host once: first `https://ingest.monitor.io`, then `https://cronitor.link`, then `https://monitor.io`. With an EU `ingest_url` it is `https://eu.ingest.monitor.io`, then `https://eu.cronitor.link`, and never a US host. After a fallback host answers, requests start at that host for 5 minutes. Any other `ingest_url`, such as a proxy, is the only host tried.
 
 ## Command Line Usage
 

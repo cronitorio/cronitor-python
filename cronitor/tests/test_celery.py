@@ -139,7 +139,7 @@ class CeleryPingMessageTests(CaptureTestCase):
 
 
 class CeleryWithoutApiKeyTests(CaptureTestCase):
-    """Error tracking alone (an ingest key, no API key): no pings, no monitor sync, no error lines."""
+    """An ingest key and no API key: pings and error events, no monitor sync, no error lines."""
 
     def setUp(self):
         super().setUp()
@@ -200,17 +200,15 @@ class CeleryWithoutApiKeyTests(CaptureTestCase):
                                           reason=ConnectionError('try again'), einfo=None)
         self.celery.unbind_after_task(sender=self.task)
 
-    def test_a_successful_task_sends_no_ping_and_logs_no_error(self):
-        self.assertNothingAtWarningOrHigher(self.records(self._succeed))
-        self.session.get.assert_not_called()
-
-    def test_a_failed_task_sends_no_ping_and_logs_no_error(self):
-        self.assertNothingAtWarningOrHigher(self.records(self._fail))
-        self.session.get.assert_not_called()
-
-    def test_a_retried_task_sends_no_ping_and_logs_no_error(self):
-        self.assertNothingAtWarningOrHigher(self.records(self._retry))
-        self.session.get.assert_not_called()
+    def test_tasks_ping_with_the_ingest_key(self):
+        def run():
+            self._succeed()
+            self._fail()
+            self._retry()
+        self.assertNothingAtWarningOrHigher(self.records(run))
+        sent = [(sent.kwargs['params']['state'], sent.kwargs['url']) for sent in self.session.get.call_args_list]
+        url = 'https://ingest.monitor.io/p/%s/tasks.import_orders' % cronitor.ingest_key
+        self.assertEqual(sent, [(state, url) for state in ('run', 'complete', 'run', 'fail', 'run', 'fail')])
 
     def test_the_failure_event_is_still_sent_bound_to_the_task(self):
         self._fail()
@@ -219,14 +217,19 @@ class CeleryWithoutApiKeyTests(CaptureTestCase):
         self.assertEqual(event['transaction'], 'tasks.import_orders')
         self.assertEqual(event['exception']['values'][-1]['mechanism'], {'type': 'celery', 'handled': False})
 
-    def test_one_debug_line_per_process_says_pings_are_off(self):
+    def test_without_either_key_no_ping_is_sent_and_one_debug_line_per_process_says_so(self):
+        cronitor.ingest_key = None
+
         def run():
             self._succeed()
             self._fail()
             self._retry()
-        lines = [r.getMessage() for r in self.records(run) if r.name == 'cronitor.celery']
+        records = self.records(run)
+        self.assertNothingAtWarningOrHigher(records)
+        self.session.get.assert_not_called()
+        lines = [r.getMessage() for r in records if r.name == 'cronitor.celery']
         self.assertEqual(len(lines), 1, lines)
-        self.assertIn('no API key', lines[0])
+        self.assertIn('no API key or ingest key', lines[0])
 
     def test_pings_start_when_the_key_is_set_after_initialize(self):
         cronitor.api_key = 'rest-api-key'

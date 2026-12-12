@@ -8,7 +8,9 @@ from yaml.loader import SafeLoader
 
 
 import cronitor
+from . import hosts
 from .ingest import base_url, ingest_timeout, own_request, remember_key
+from urllib3.exceptions import MaxRetryError
 from urllib3.util.retry import Retry
 from requests.adapters import HTTPAdapter
 
@@ -23,9 +25,19 @@ class _OwnSession(requests.Session):
             return super().request(*args, **kwargs)
 
 
+class _HostRetry(Retry):
+    """Retry, except that a request with several ingest hosts (``hosts.walk``) is not sent to the same
+    host again when it got no response."""
+
+    def increment(self, method=None, url=None, response=None, error=None, _pool=None, _stacktrace=None):
+        if error and hosts.one_attempt():
+            raise MaxRetryError(_pool, url, error) from error
+        return super().increment(method, url, response, error, _pool, _stacktrace)
+
+
 def retry_session(retries, session=None, backoff_factor=0.3):
     session = session or _OwnSession()
-    retry = Retry(
+    retry = _HostRetry(
         total=retries,
         read=retries,
         connect=retries,
@@ -171,11 +183,14 @@ class Monitor(object):
             raise cronitor.APIError("An unexpected error occured when deleting '%s'" % self.key)
 
     def ping(self, **params):
-        if not self.api_key:
-            logger.error('No API key detected. Set cronitor.api_key or initialize Monitor with kwarg api_key.')
+        if not self._ping_key():
+            logger.error('No API key or ingest key detected. Set cronitor.api_key or cronitor.ingest_key, '
+                         'or initialize Monitor with kwarg api_key.')
             return
 
-        return self._req.get(url=self._ping_api_url(), params=self._clean_params(params), timeout=ingest_timeout(), headers=self._headers)
+        params = self._clean_params(params)
+        return hosts.walk(base_url(), lambda host: self._req.get(
+            url=self._ping_api_url(host), params=params, timeout=ingest_timeout(), headers=self._headers))
 
     def ok(self):
         self.ping(state=cronitor.State.OK)
@@ -231,9 +246,17 @@ class Monitor(object):
             'env': self.env,
         }
 
-    def _ping_api_url(self):
-        remember_key(self.api_key)      # again: api_key can be assigned after __init__
-        return "{}/p/{}/{}".format(base_url(), self.api_key, self.key)
+    def _ping_key(self):
+        """The key a ping is sent with: the API key, or without one ``cronitor.ingest_key``."""
+        for key in (self.api_key, cronitor.ingest_key):
+            key = key.strip() if isinstance(key, str) else key
+            if key:
+                return key
+
+    def _ping_api_url(self, host=None):
+        key = self._ping_key()
+        remember_key(key)      # again: a key can be assigned after __init__
+        return "{}/p/{}/{}".format(host or base_url(), key, self.key)
 
     @classmethod
     def list(cls, keys=None, page=1, pageSize=100, auto_paginate=False, **filters):
@@ -317,8 +340,8 @@ class Monitor(object):
 
     @classmethod
     def _monitor_api_url(cls, key=None):
-        if not key: return "https://cronitor.io/api/monitors"
-        return "https://cronitor.io/api/monitors/{}".format(key)
+        if not key: return "https://monitor.io/api/monitors"
+        return "https://monitor.io/api/monitors/{}".format(key)
 
 def _ping_message(message):
     """The message of a ping as it is sent: its text with credentials replaced, as in the text of an event.

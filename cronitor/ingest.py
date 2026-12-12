@@ -1,7 +1,8 @@
 """Envelope encoding and background transport for exception and message events.
 
 Payloads use the Sentry envelope format and are posted to ``/e`` on
-``cronitor.ingest_url``, authenticated with ``cronitor.ingest_key``.
+``cronitor.ingest_url``, authenticated with ``cronitor.ingest_key``. When that URL is one of
+Cronitor's own hosts and it does not answer, the envelope goes to the next one (see ``hosts``).
 Sending happens on one daemon thread with a bounded queue, so callers are never
 blocked by the network and never see a transport error.
 """
@@ -21,11 +22,12 @@ from datetime import datetime, timezone
 from urllib.parse import urlparse
 
 import cronitor
+from . import hosts
 from ._version import __version__
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_INGEST_URL = 'https://cronitor.link'
+DEFAULT_INGEST_URL = hosts.US_HOSTS[0]
 SDK_NAME = 'cronitor-python'
 SDK_VERSION = __version__
 
@@ -40,6 +42,7 @@ MAX_EVENT_BYTES = 200 * 1000
 # frames kept per exception, tried in turn until the event fits
 TRIMMED_FRAMES = (20, 10, 5, 2, 1)
 
+EVENT_PATH = '/e'
 EVENT_CONTENT_TYPE = 'application/json'
 FILTERED = '[Filtered]'
 # shorter values are not treated as keys: replacing them would only garble events
@@ -83,7 +86,7 @@ if hasattr(os, 'register_at_fork'):
 
 
 def base_url():
-    """The URL that telemetry pings are sent under: ``cronitor.ingest_url`` with a scheme and no trailing slash."""
+    """``cronitor.ingest_url`` with a scheme and no trailing slash. ``hosts.walk`` picks the hosts for a ping by it."""
     raw = (cronitor.ingest_url or DEFAULT_INGEST_URL).strip() or DEFAULT_INGEST_URL
     if '://' not in raw:
         raw = 'https://' + raw
@@ -126,7 +129,7 @@ def credentials_from_key(key, ingest_url=None):
     netloc = '{}:{}'.format(host, port) if port is not None else host
     path = parsed.path.strip('/')
     prefix = '/' + path if path else ''
-    url = '{}://{}{}/e'.format(parsed.scheme, netloc, prefix)
+    url = '{}://{}{}{}'.format(parsed.scheme, netloc, prefix, EVENT_PATH)
     public_dsn = '{}://{}@{}{}/1'.format(parsed.scheme, key, netloc, prefix)
     return key, url, public_dsn
 
@@ -518,8 +521,10 @@ class Transport(object):
                 self._reported_rate_limit = True
                 logger.warning('Cronitor is rate limited for %.0f more seconds; dropping envelopes until then.', left)
             return
+        data, headers = gzip.compress(body, 6), request_headers(ingest_key)
         try:
-            response = self._send(url, gzip.compress(body, 6), request_headers(ingest_key), ingest_timeout())
+            response = hosts.walk(url[:-len(EVENT_PATH)], lambda host: self._send(
+                host + EVENT_PATH, data, headers, ingest_timeout()))
         except Exception as e:
             self._report_send_failure('Cronitor could not send an envelope to %s: %s.', url, e)
             return
