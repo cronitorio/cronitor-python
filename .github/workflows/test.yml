@@ -63,13 +63,13 @@ jobs:
       - name: Install every integration against the real frameworks
         run: |
           python - <<'PY'
-          import cronitor
-          import cronitor.asgi, cronitor.celery, cronitor.django, cronitor.flask, cronitor.starlette, cronitor.wsgi
-          from cronitor import integrations
-          cronitor.init(ingest_key='0' * 32, ingest_url='http://127.0.0.1:9')
+          import monitorio
+          import monitorio.asgi, monitorio.celery, monitorio.django, monitorio.flask, monitorio.starlette, monitorio.wsgi
+          from monitorio import integrations
+          monitorio.init(ingest_key='0' * 32, ingest_url='http://127.0.0.1:9')
           missing = {'excepthook', 'threading', 'logging', 'httplib', 'django', 'flask', 'starlette'} - integrations._installed
           assert not missing, 'integrations not installed: %s' % sorted(missing)
-          cronitor.init(ingest_key='0' * 32, ingest_url='http://127.0.0.1:9')   # idempotent
+          monitorio.init(ingest_key='0' * 32, ingest_url='http://127.0.0.1:9')   # idempotent
           print('installed:', sorted(integrations._installed))
           PY
       - name: Run tests
@@ -125,9 +125,9 @@ jobs:
         run: |
           python - <<'PY'
           import sys
-          import cronitor
-          from cronitor import integrations
-          cronitor.init(ingest_key='0' * 32, ingest_url='http://127.0.0.1:9')
+          import monitorio
+          from monitorio import integrations
+          monitorio.init(ingest_key='0' * 32, ingest_url='http://127.0.0.1:9')
           assert integrations._installed == {'excepthook', 'threading', 'logging', 'httplib'}, integrations._installed
           loaded = [name for name in ('django', 'flask', 'starlette', 'celery') if name in sys.modules]
           assert not loaded, loaded
@@ -197,7 +197,7 @@ jobs:
         # ExceptionGroup is used by one test that is skipped where it does not exist.
         run: >
           ruff check --output-format=github --target-version py38 --select E9,F63,F7,F82
-          --config 'builtins = ["ExceptionGroup"]' cronitor setup.py
+          --config 'builtins = ["ExceptionGroup"]' monitorio setup.py
 
   package:
     name: package
@@ -216,17 +216,17 @@ jobs:
           pip install -r requirements-tools.txt
           python -m build
           twine check --strict dist/*
-      - name: The version is the same in setup.py and cronitor/_version.py
+      - name: The version is the same in setup.py and monitorio/_version.py
         run: |
           python - <<'PY'
           import glob, re
-          version = re.search(r"__version__ = '([^']+)'", open('cronitor/_version.py').read()).group(1)
-          wheels = glob.glob('dist/cronitor-%s-*.whl' % version)
-          assert wheels, 'no wheel for cronitor/_version.py version %s in %s' % (version, glob.glob('dist/*'))
+          version = re.search(r"__version__ = '([^']+)'", open('monitorio/_version.py').read()).group(1)
+          wheels = glob.glob('dist/monitorio_sdk-%s-*.whl' % version)
+          assert wheels, 'no wheel for monitorio/_version.py version %s in %s' % (version, glob.glob('dist/*'))
           PY
       - name: Install the wheel into a clean environment and import it
         run: |
           python -m venv /tmp/wheel-env
           /tmp/wheel-env/bin/pip install dist/*.whl
-          cd /tmp && /tmp/wheel-env/bin/python -c "import cronitor, cronitor.wsgi, cronitor.asgi; cronitor.init(ingest_key='0' * 32, ingest_url='http://127.0.0.1:9'); print(cronitor.ingest.SDK_VERSION)"
-          /tmp/wheel-env/bin/cronitor --help
+          cd /tmp && /tmp/wheel-env/bin/python -c "import monitorio, monitorio.wsgi, monitorio.asgi; monitorio.init(ingest_key='0' * 32, ingest_url='http://127.0.0.1:9'); print(monitorio.ingest.SDK_VERSION)"
+          /tmp/wheel-env/bin/monitorio --help
