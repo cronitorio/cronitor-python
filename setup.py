@@ -7,7 +7,7 @@ setup(
     name='monitorio-sdk',
     version='4.12.0',
     packages=find_packages(),
-    url='https://github.com/cronitorio/cronitor-python',
+    url='https://github.com/monitor-io/monitorio-python',
     license='MIT License',
     author='August Flanagan',
     author_email='august@monitor.io',
