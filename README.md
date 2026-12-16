@@ -328,6 +328,32 @@ event = group.event(events['data'][0]['event_id'])
 
 `ErrorApp.list` and `ErrorGroup.list` return one page (`page`, `pageSize`, default 50 rows). Pass `auto_paginate=True` to fetch every page. The API returns at most 200 rows in a page, so auto-pagination uses a page size of 200 when `pageSize` is larger.
 
+## MCP Servers
+
+See which tools your MCP server's users call, how fast each one answers, and how it fails. Calls are sent with the same ingest key as errors.
+
+Wrap an ASGI app, such as one built with the official `mcp` package:
+
+```python
+import monitorio
+
+monitorio.init(ingest_key='your_ingest_key')
+
+app = monitorio.mcp.ASGIMiddleware(app, server='acme', path='/mcp')
+```
+
+Or decorate a Django view:
+
+```python
+@monitorio.mcp.django_view(server='acme', account=lambda request: request.user.pk)
+def mcp(request):
+    ...
+```
+
+`account` is optional. It returns your own ID for the account that made the request, and is called after your handler has run. `ASGIMiddleware` takes it too, and passes it the ASGI scope.
+
+Tool arguments and results are never sent, only their sizes. Each tool call is sent with its name, duration, outcome, account and client. Other requests, such as tool lists and rejected sign-ins, are sent as counts.
+
 ## Configuring Monitors
 
 ### YAML Configuration File

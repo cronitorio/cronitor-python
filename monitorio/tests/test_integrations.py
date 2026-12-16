@@ -271,21 +271,25 @@ class OwnTrafficTests(CaptureTestCase):
                          'Max retries exceeded with url: /p/[Filtered]/nightly-import')
 
 
+def configure_django():
+    import django
+    from django.conf import settings
+    if not settings.configured:
+        settings.configure(
+            DEBUG=False, SECRET_KEY='test', ALLOWED_HOSTS=['testserver'], ROOT_URLCONF=__name__,
+            INSTALLED_APPS=['django.contrib.auth', 'django.contrib.contenttypes'],
+            DATABASES={'default': {'ENGINE': 'django.db.backends.sqlite3', 'NAME': ':memory:'}},
+            LOGGING_CONFIG=None,
+        )
+        django.setup()
+
+
 @unittest.skipUnless(HAS_DJANGO, 'django is not installed')
 class DjangoTests(CaptureTestCase):
 
     @classmethod
     def setUpClass(cls):
-        import django
-        from django.conf import settings
-        if not settings.configured:
-            settings.configure(
-                DEBUG=False, SECRET_KEY='test', ALLOWED_HOSTS=['testserver'], ROOT_URLCONF=__name__,
-                INSTALLED_APPS=['django.contrib.auth', 'django.contrib.contenttypes'],
-                DATABASES={'default': {'ENGINE': 'django.db.backends.sqlite3', 'NAME': ':memory:'}},
-                LOGGING_CONFIG=None,
-            )
-            django.setup()
+        configure_django()
 
     def test_view_exception_is_unhandled_with_request_and_no_pii_by_default(self):
         from django.test import Client
