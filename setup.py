@@ -5,7 +5,7 @@ with open("README.md", "r", encoding="utf-8") as fh:
 
 setup(
     name='monitorio-sdk',
-    version='4.12.1',
+    version='4.13.0',
     packages=find_packages(),
     url='https://github.com/monitor-io/monitorio-python',
     license='MIT License',
