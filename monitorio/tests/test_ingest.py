@@ -11,6 +11,7 @@ from unittest.mock import patch
 
 import monitorio
 from monitorio import ingest
+from monitorio._user_agent import USER_AGENT
 from monitorio.tests.envelope_parser import FakeResponse, RecordingSend, parse_envelope
 from monitorio.tests.local_server import LocalServer
 
@@ -326,7 +327,7 @@ class TransportTests(unittest.TestCase):
         self.assertEqual(call.headers, {
             'Content-Type': 'application/x-sentry-envelope',
             'Content-Encoding': 'gzip',
-            'User-Agent': 'monitorio-python',
+            'User-Agent': USER_AGENT,
             'X-Sentry-Auth': 'Sentry sentry_key=%s, sentry_version=7, sentry_client=monitorio-python/%s'
                              % (FAKE_INGEST_KEY, ingest.SDK_VERSION),
         })
@@ -651,7 +652,7 @@ class LocalCollectorTests(unittest.TestCase):
         self.assertEqual((method, path), ('POST', '/e'))
         self.assertEqual(headers['Content-Type'], 'application/x-sentry-envelope')
         self.assertEqual(headers['Content-Encoding'], 'gzip')
-        self.assertEqual(headers['User-Agent'], 'monitorio-python')
+        self.assertEqual(headers['User-Agent'], USER_AGENT)
         self.assertTrue(headers['X-Sentry-Auth'].startswith('Sentry sentry_key=%s, sentry_version=7,' % FAKE_INGEST_KEY))
         header, items = parse_envelope(body)
         self.assertEqual(header['event_id'], '1' * 32)
