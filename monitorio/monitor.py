@@ -9,6 +9,7 @@ from yaml.loader import SafeLoader
 
 import monitorio
 from . import hosts
+from ._user_agent import USER_AGENT
 from .ingest import base_url, ingest_timeout, own_request, remember_key
 from urllib3.exceptions import MaxRetryError
 from urllib3.util.retry import Retry
@@ -53,7 +54,7 @@ YAML = 'yaml'
 
 class Monitor(object):
     _headers = {
-        'User-Agent': 'monitorio-python',
+        'User-Agent': USER_AGENT,
     }
 
     _req = retry_session(retries=3)

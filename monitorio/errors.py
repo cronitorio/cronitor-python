@@ -1,6 +1,7 @@
 import json
 
 import monitorio
+from ._user_agent import USER_AGENT
 from .monitor import Struct, retry_session
 
 API_BASE_URL = 'https://monitor.io'
@@ -16,7 +17,7 @@ def _require_api_key(api_key):
 
 
 def _headers(api_version=None, json_body=False):
-    headers = {'User-Agent': 'monitorio-python'}
+    headers = {'User-Agent': USER_AGENT}
     if json_body:
         headers['Content-Type'] = 'application/json'
     version = api_version or monitorio.api_version

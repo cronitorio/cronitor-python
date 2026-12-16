@@ -23,6 +23,7 @@ from urllib.parse import urlparse
 
 import monitorio
 from . import hosts
+from ._user_agent import USER_AGENT
 from ._version import __version__
 
 logger = logging.getLogger(__name__)
@@ -146,7 +147,7 @@ def request_headers(ingest_key):
     return {
         'Content-Type': 'application/x-sentry-envelope',
         'Content-Encoding': 'gzip',
-        'User-Agent': 'monitorio-python',
+        'User-Agent': USER_AGENT,
         'X-Sentry-Auth': auth_header(ingest_key),
     }
 

@@ -5,6 +5,7 @@ from unittest.mock import MagicMock
 from urllib.parse import parse_qs, urlsplit
 
 import monitorio
+from monitorio._user_agent import USER_AGENT
 from monitorio.tests.local_server import LocalServer
 
 FAKE_KEY = 'd3x0c1'
@@ -56,7 +57,7 @@ class MonitorPingTests(unittest.TestCase):
 
         ping.assert_called_once_with(
             headers={
-                'User-Agent': 'monitorio-python',
+                'User-Agent': USER_AGENT,
             },
             params=params,
             timeout=5,
