@@ -13,7 +13,7 @@
 
 > Moved from `cronitorio/cronitor-python` ([`cronitor`](https://pypi.org/project/cronitor/) on PyPI).
 
-[Monitor.io](https://monitor.io/) provides end-to-end monitoring for background jobs, websites, APIs, and anything else that can send or receive an HTTP request. This library provides convenient access to the Monitor.io API from applications written in Python. See our [API docs](https://monitor.io/docs/api) for detailed references on configuring monitors and sending telemetry pings.
+[Monitor.io](https://monitor.io/) is production monitoring for developers and their agents — error tracking, cron and background job monitoring, uptime checks, heartbeats, web analytics, and status pages in one tool. Use the Python SDK to capture errors, monitor background jobs and scheduled tasks, send custom telemetry, and configure monitors via the API. See the [Monitor.io docs](https://monitor.io/docs) for full reference guides.
 
 In this guide:
 
