@@ -14,6 +14,7 @@ from .errors import ErrorApp, ErrorGroup
 from . import capture, ingest
 from .ingest import flush
 from .capture import capture_exception, capture_message
+from . import mcp
 from .scope import set_user, set_tag, set_extra, set_context, add_breadcrumb
 
 logger = logging.getLogger(__name__)

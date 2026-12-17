@@ -433,6 +433,16 @@ class Transport(object):
         ingest_key, url, public_dsn = credentials
         return self._put(('event', url, ingest_key, public_dsn, event['event_id'], event_bytes(event)))
 
+    def submit_item(self, item_type, payload):
+        """Queue one envelope item that is not an event. Returns False when it was not queued."""
+        credentials = self._credentials()
+        if credentials is None:
+            return False
+        ingest_key, url, public_dsn = credentials
+        headers = {'sent_at': format_timestamp(), 'sdk': sdk_info(), 'dsn': public_dsn}
+        item = {'type': item_type, 'content_type': EVENT_CONTENT_TYPE}
+        return self._put(('envelope', url, ingest_key, serialize_envelope(headers, [(item, json_bytes(payload))])))
+
     def flush(self, timeout=2.0):
         """Wait up to ``timeout`` seconds for queued items to be sent."""
         if self._thread is None or self._pid != os.getpid() or not self._thread.is_alive():
@@ -492,7 +502,7 @@ class Transport(object):
             thread.start()
             self._thread = thread
             self._pid = pid
-        _register_atexit()
+        register_atexit()
 
     # worker side
 
@@ -504,6 +514,9 @@ class Transport(object):
                 if kind == 'event':
                     _, url, ingest_key, public_dsn, event_id, payload = item
                     self._deliver(url, ingest_key, event_envelope(payload, event_id, dsn=public_dsn))
+                elif kind == 'envelope':
+                    _, url, ingest_key, body = item
+                    self._deliver(url, ingest_key, body)
                 elif kind == 'flush':
                     item[1].set()
             except Exception as e:
@@ -566,6 +579,7 @@ class Transport(object):
 
 
 _transport = Transport()
+_before_flush = []
 _atexit_registered = False
 _finalizer_pid = None
 
@@ -590,9 +604,20 @@ def submit_event(event):
     return _transport.submit_event(event)
 
 
+def submit_item(item_type, payload):
+    return _transport.submit_item(item_type, payload)
+
+
+def before_flush(func):
+    """Have ``func`` called by flush(), to queue what it still holds."""
+    _before_flush.append(func)
+
+
 def flush(timeout=2.0):
     """Block up to ``timeout`` seconds while queued events are sent."""
     try:
+        for func in _before_flush:
+            func()
         return _transport.flush(timeout)
     except Exception as e:
         logger.warning('Monitor.io flush failed: %s', e)
@@ -603,7 +628,7 @@ def _flush_at_exit():
     flush(ATEXIT_FLUSH_TIMEOUT)
 
 
-def _register_atexit():
+def register_atexit():
     global _atexit_registered, _finalizer_pid
     if not _atexit_registered:
         _atexit_registered = True
